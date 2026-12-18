@@ -7,22 +7,18 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from threading import Lock
 
 from headless import Driver, Session, find_window, load, wait_for
 
-output = Lock()
 
 
 def emit(**data):
-    with output:
-        print(json.dumps(data), flush=True)
+    print(json.dumps(data), flush=True)
 
 
 class Pad:
     def __init__(self, session, name):
         self.name = name
-        self.lock = Lock()
         root = Path('/out') / name
         root.mkdir(mode=0o700)
         path = str(root / 'readback.sock')
@@ -42,34 +38,33 @@ class Pad:
         self.failed = False
 
     def type_line(self, text):
-        with self.lock:
-            partial = b''
-            try:
-                if self.failed or not text.isascii() or not text.isprintable() or not 0 < len(text) <= 260:
-                    raise ValueError('Restart the session before sending more text.')
-                args = dict(self.target, text=text + '\n', session=self.name, delivery_mode='background')
-                with ThreadPoolExecutor(max_workers=1) as pool:
-                    call = pool.submit(self.driver.call, 'type_text', args, timeout=25)
-                    deadline = time.monotonic() + 26
-                    while b'\r' not in partial and len(partial) <= len(text):
-                        try:
-                            data = self.reader.recv(1024)
-                        except socket.timeout:
-                            if call.done() or time.monotonic() > deadline:
-                                break
-                            continue
-                        if not data:
+        partial = b''
+        try:
+            if self.failed or not text.isascii() or not text.isprintable() or not 0 < len(text) <= 260:
+                raise ValueError('Restart the session before sending more text.')
+            args = dict(self.target, text=text + '\n', session=self.name, delivery_mode='background')
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                call = pool.submit(self.driver.call, 'type_text', args, timeout=25)
+                deadline = time.monotonic() + 26
+                while b'\r' not in partial and len(partial) <= len(text):
+                    try:
+                        data = self.reader.recv(1024)
+                    except socket.timeout:
+                        if call.done() or time.monotonic() > deadline:
                             break
-                        partial += data
-                        emit(lane=self.name, preview=partial.decode('ascii', 'replace').rstrip('\r'))
-                    code, result = call.result()
-                if code or partial != text.encode() + b'\r':
-                    raise ValueError(result.get('reason', 'Terminal readback mismatch'))
-                emit(lane=self.name, line=text)
-            except Exception as error:
-                # Never replay a prefix or promote a failed request to foreground input.
-                self.failed = True
-                emit(lane=self.name, error=str(error), partial=partial.decode('ascii', 'replace').strip())
+                        continue
+                    if not data:
+                        break
+                    partial += data
+                    emit(preview=partial.decode('ascii', 'replace').rstrip('\r'))
+                code, result = call.result()
+            if code or partial != text.encode() + b'\r':
+                raise ValueError(result.get('reason', 'Terminal readback mismatch'))
+            emit(line=text)
+        except Exception as error:
+            # Never replay a prefix or promote a failed request to foreground input.
+            self.failed = True
+            emit(error=str(error), partial=partial.decode('ascii', 'replace').strip())
 
 
 def main():
@@ -82,24 +77,21 @@ def main():
     # Avoid moving the targets during the first background keystrokes.
     with session.config.open('a') as config:
         config.write('hl.config({ animations = { enabled = false } })\n')
-    pads = {}
+    pad = None
     try:
         wait_for(lambda: Path('/run/private/wayland-1').is_socket(), 8, 'Headless Sway failed')
         session.start()
         _, checks = load(session, Path('/deps/cua-hyprland-plugin.so'))
         if not all(checks.values()):
             raise RuntimeError(f'Incompatible plugin. Rebuild with bin/prepare. {checks}')
-        for name in ('alpha', 'beta'):
-            pads[name] = Pad(session, name)
+        pad = Pad(session, 'writer')
         session.spawn('deskchoir-foreground', 'sleep', 'infinity')
         time.sleep(.5)
         emit(ready=True)
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            for line in sys.stdin:
-                request = json.loads(line)
-                pool.submit(pads[request['lane']].type_line, request['text'])
+        for line in sys.stdin:
+            pad.type_line(json.loads(line)["text"])
     finally:
-        for pad in pads.values():
+        if pad:
             pad.driver.stop()
         session.stop()
         parent.terminate()

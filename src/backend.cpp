@@ -1,12 +1,14 @@
 #include "backend.h"
+#include <QThread>
+#include <utility>
 
-#include <QNetworkProxy>
-#include <QFileInfo>
 #include <QClipboard>
 #include <QDir>
+#include <QFileInfo>
 #include <QGuiApplication>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QNetworkProxy>
 #include <QNetworkReply>
 #include <QRegularExpression>
 #include <QSaveFile>
@@ -23,12 +25,22 @@ QString printable(QString text) {
     text.replace(QChar(0x2014), "-").replace(QChar(0x2013), "-");
     return text.simplified();
 }
+} // namespace
+
+Lane::Lane(QString title, QObject *parent) : QObject(parent), name(title) {
+    watchdog.setSingleShot(true);
+    connect(&watchdog, &QTimer::timeout, this, [this] { fail(tr("The desktop stopped responding.")); });
+}
+
+Lane::~Lane() {
+    release();
 }
 
 QString Lane::state() const {
+    if (paused) return typing ? tr("Finishing paragraph") : tr("Sleeping");
     if (!problem.isEmpty()) return tr("Check input");
-    if (paused) return typing ? tr("Pausing") : tr("Paused");
-    if (thinking) return tr("Thinking");
+    if (busy() && !running) return tr("Queued");
+    if (pending) return tr("Thinking");
     if (typing) return tr("Typing");
     if (!lines.isEmpty()) return tr("Starting desktop");
     if (!question.isEmpty()) return tr("Needs you");
@@ -39,25 +51,101 @@ void Lane::copy() const {
     QGuiApplication::clipboard()->setText(draft);
 }
 
-void Lane::pause() {
-    if (!busy()) return;
-    paused = !paused;
-    pump();
+QJsonObject Lane::snapshot() const {
+    return {{"name", name},
+            {"task", task},
+            {"draft", draft},
+            {"question", question},
+            {"sleeping", paused},
+            {"pending", pending},
+            {"instruction", instruction},
+            {"lines", QJsonArray::fromStringList(lines)},
+            {"followup", followup}};
+}
+
+void Lane::restore(const QJsonObject &data) {
+    draft = data["draft"].toString();
+    task = data["task"].toString();
+    question = data["question"].toString();
+    pending = data["pending"].toBool();
+    instruction = data["instruction"].toString();
+    followup = data["followup"].toString();
+    for (auto v : data["lines"].toArray())
+        lines << v.toString();
+    // Restore unfinished batches asleep. Opening the app never sends a request.
+    paused = data["sleeping"].toBool() || busy();
+}
+
+void Lane::sleep() {
+    paused = true;
+    if (!typing) release();
+    emit changed();
+}
+
+void Lane::release() {
+    watchdog.stop();
+    if (reply) {
+        auto *old = std::exchange(reply, nullptr);
+        old->abort();
+    }
+    if (desktop) {
+        auto *old = std::exchange(desktop, nullptr);
+        old->disconnect(this);
+        if (old->state() == QProcess::NotRunning)
+            old->deleteLater();
+        else {
+            connect(old, &QProcess::finished, old, &QProcess::deleteLater);
+            old->kill();
+        }
+    }
+    running = ready = typing = false;
+    preview.clear();
+    emit previewChanged();
 }
 
 void Lane::fail(const QString &message) {
     lines.clear();
+    pending = false;
+    instruction.clear();
     followup.clear();
-    typing = thinking = paused = false;
-    preview.clear();
     problem = message;
+    release();
+    emit changed();
+}
+
+void Lane::activate(QNetworkAccessManager &network, const QString &program) {
+    running = true;
+    desktop = new QProcess(this);
+    connect(desktop, &QProcess::readyReadStandardOutput, this, [this] {
+        while (desktop && desktop->canReadLine()) {
+            auto event = QJsonDocument::fromJson(desktop->readLine()).object();
+            if (event.isEmpty()) continue; // A D-Bus service may announce itself on stdout.
+            if (event["ready"].toBool()) {
+                ready = true;
+                watchdog.stop();
+                pump();
+            } else if (!ready && event.contains("error")) {
+                fail(tr("Desktop unavailable. %1").arg(event["error"].toString()));
+            } else
+                receive(event);
+        }
+    });
+    connect(desktop, &QProcess::finished, this, [this] {
+        fail(tr("Desktop unavailable. %1").arg(QString::fromUtf8(desktop->readAllStandardError().right(180))));
+    });
+    connect(desktop, &QProcess::errorOccurred, this,
+            [this] { fail(tr("Desktop unavailable. %1").arg(desktop->errorString())); });
+    watchdog.start(60000);
+    desktop->start(program, {});
+    if (pending) generate(network);
     emit changed();
 }
 
 void Lane::pump() {
     if (ready && !paused && !typing && !lines.isEmpty()) {
         typing = true;
-        emit send(lines.first());
+        watchdog.start(35000);
+        desktop->write(encode({{"text", lines.first()}}) + '\n');
     }
     emit changed();
 }
@@ -65,59 +153,71 @@ void Lane::pump() {
 void Lane::receive(const QJsonObject &event) {
     if (!typing || lines.isEmpty()) return;
     if (event.contains("preview")) {
-        const auto text = event["preview"].toString();
+        auto text = event["preview"].toString();
         if (lines.first().startsWith(text)) preview = text;
-        emit changed();
+        emit previewChanged();
         return;
     }
+    watchdog.stop();
     preview.clear();
+    emit previewChanged();
     if (event.contains("error") || event["line"].toString() != lines.first()) {
-        fail(tr("Input interrupted. Reopen Deskchoir to retry. %1").arg(event["error"].toString()));
+        fail(tr("Input interrupted. Check your draft before retrying. %1").arg(event["error"].toString()));
         return;
     }
     typing = false;
-    emit append(lines.takeFirst());
-    if (lines.isEmpty()) {
-        question = followup;
-        paused = false;
-    }
+    const auto paragraph = lines.takeFirst();
+    // Offscreen workspaces have no editor. The stored draft is authoritative.
+    if (!draft.isEmpty()) draft += "\n\n";
+    draft += paragraph;
+    emit append(paragraph);
+    emit edited();
+    if (lines.isEmpty()) question = std::exchange(followup, {});
+    if (lines.isEmpty() || paused) release();
     pump();
 }
 
-void Lane::generate(QNetworkAccessManager &network, const QString &message) {
-    if (busy()) return;
-    problem.clear();
-    thinking = true;
-    emit changed();
+void Lane::generate(QNetworkAccessManager &network) {
     const QString system = QStringLiteral(
         "You are one coauthor in a local shared editor. Output JSON only with keys lines and question. "
         "Write 2 or 3 useful, concise NEW paragraphs for the task in lines. Each is a plain printable ASCII "
-        "string under 160 characters. Each paragraph must be a statement. Never include questions in lines. Do not repeat the draft. No markdown, no meta commentary. "
+        "string under 160 characters. Each paragraph must be a statement. Never include questions in lines. Do "
+        "not repeat the draft. No markdown, no meta commentary. "
         "When a decision is needed, ask one specific short question in question, otherwise use an empty "
         "string. Never claim to have taken external actions. Honor any answer to a previous question.");
-    const QJsonObject context{{"task", task}, {"draft", draft.right(6000)}, {"previous_question", question},
-                              {"instruction_or_answer", message}};
-    const QJsonArray chat{QJsonObject{{"role","system"},{"content",system}},
-                          QJsonObject{{"role","user"},{"content",QString::fromUtf8(encode(context))}}};
-    const QJsonObject string{{"type","string"}};
-    const QJsonObject schema{{"type","object"},{"required",QJsonArray{"lines","question"}},
-        {"properties",QJsonObject{{"lines",QJsonObject{{"type","array"},{"items",string},{"maxItems",3}}},
-                                   {"question",string}}}};
+    const QJsonObject context{{"task", task},
+                              {"draft", draft.right(6000)},
+                              {"previous_question", question},
+                              {"instruction_or_answer", instruction}};
+    const QJsonArray chat{QJsonObject{{"role", "system"}, {"content", system}},
+                          QJsonObject{{"role", "user"}, {"content", QString::fromUtf8(encode(context))}}};
+    const QJsonObject string{{"type", "string"}};
+    const QJsonObject schema{
+        {"type", "object"},
+        {"required", QJsonArray{"lines", "question"}},
+        {"properties", QJsonObject{{"lines", QJsonObject{{"type", "array"}, {"items", string}, {"maxItems", 3}}},
+                                   {"question", string}}}};
     QNetworkRequest req(QUrl("http://127.0.0.1:11434/api/chat"));
     req.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
     req.setTransferTimeout(120000);
     req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
-    auto *reply = network.post(req, encode({{"model","qwen3:8b"},{"messages",chat},{"format",schema},
-        {"think",false},{"stream",false},{"options",QJsonObject{{"num_predict",420},{"temperature",0.4}}}}));
-    connect(reply, &QNetworkReply::finished, this, [this, reply, id = ++generation] {
-        reply->deleteLater();
-        if (!thinking || generation != id) return;
-        thinking = false;
-        if (reply->error() != QNetworkReply::NoError) {
-            fail(tr("Check Ollama and qwen3:8b. %1").arg(reply->errorString()));
+    reply = network.post(req, encode({{"model", "qwen3:8b"},
+                                      {"messages", chat},
+                                      {"format", schema},
+                                      {"think", false},
+                                      {"stream", false},
+                                      {"options", QJsonObject{{"num_predict", 420}, {"temperature", 0.4}}}}));
+    connect(reply, &QNetworkReply::finished, this, [this, response = reply] {
+        response->deleteLater();
+        if (reply != response) return;
+        reply = nullptr;
+        pending = false;
+        instruction.clear();
+        if (response->error() != QNetworkReply::NoError) {
+            fail(tr("Check Ollama and qwen3:8b. %1").arg(response->errorString()));
             return;
         }
-        const auto body = QJsonDocument::fromJson(reply->readAll()).object();
+        const auto body = QJsonDocument::fromJson(response->readAll()).object();
         const auto content = body["message"].toObject()["content"].toString();
         const auto result = QJsonDocument::fromJson(content.toUtf8()).object();
         acceptPlan(result);
@@ -143,132 +243,306 @@ void Lane::acceptPlan(const QJsonObject &result) {
         fail(tr("Empty model response. Try a more specific request."));
         return;
     }
-    if (lines.isEmpty()) paused = false;
-    question = lines.isEmpty() ? followup : QString();
+    if (lines.isEmpty()) {
+        question = std::exchange(followup, {});
+        release();
+    }
     pump();
-
 }
 
-Backend::Backend(QObject *parent) : QObject(parent) {
+Backend::Backend(QObject *parent, const QString &program) : QObject(parent), sandbox(program) {
     network.setProxy(QNetworkProxy::NoProxy);
-    alpha.task = tr("Draft a team offsite invitation. Then ask which city.");
-    beta.task = tr("Write a half-day offsite agenda. Then ask about start time.");
-    const auto dir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
-    file = dir + "/drafts.json";
-    QFile input(file);
-    if (input.open(QIODevice::ReadOnly)) {
-        const auto data = QJsonDocument::fromJson(input.readAll()).object();
-        for (Lane *lane : {&alpha, &beta}) {
-            auto stored = data[lane->name].toObject();
-            lane->draft = stored["draft"].toString();
-            lane->task = stored["task"].toString(lane->task);
-            lane->question = stored["question"].toString();
-        }
+    if (sandbox.isEmpty()) {
+        const QDir bin(QCoreApplication::applicationDirPath());
+        sandbox = bin.absoluteFilePath("../lib/deskchoir/runtime/sandbox");
+        if (!QFileInfo::exists(sandbox)) sandbox = bin.absoluteFilePath("../runtime/sandbox");
     }
+    capacity = availableSlots();
+    scheduler.setSingleShot(true);
+    connect(&scheduler, &QTimer::timeout, this, &Backend::dispatch);
     debounce.setSingleShot(true);
     debounce.setInterval(300);
     connect(&debounce, &QTimer::timeout, this, &Backend::save);
-    for (Lane *lane : {&alpha, &beta}) {
-        connect(lane, &Lane::edited, &debounce, qOverload<>(&QTimer::start));
-        connect(lane, &Lane::changed, &debounce, qOverload<>(&QTimer::start));
-        connect(lane, &Lane::send, this, [this, lane](const QString &line) {
-            desktop.write(encode({{"lane",lane->name},{"text",line}}) + '\n');
-        });
-    }
-    connect(&desktop, &QProcess::readyReadStandardOutput, this, [this] {
-        while (desktop.canReadLine()) {
-            const auto event = QJsonDocument::fromJson(desktop.readLine()).object();
-            if (event["ready"].toBool()) {
-                alpha.ready = beta.ready = true;
-                alpha.pump();
-                beta.pump();
-                emit changed();
-            } else if (event["lane"] == "alpha") alpha.receive(event);
-            else if (event["lane"] == "beta") beta.receive(event);
-            else if (event.contains("error")) failed(event["error"].toString());
-        }
-    });
-    connect(&desktop, &QProcess::finished, this, [this] {
-        if (warning.isEmpty()) failed(QString::fromUtf8(desktop.readAllStandardError().right(240)));
-    });
-    connect(&desktop, &QProcess::errorOccurred, this, [this] { failed(desktop.errorString()); });
+    file = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + "/drafts.json";
+    load();
 }
 
 Backend::~Backend() {
     if (debounce.isActive()) save();
-    desktop.disconnect(this);
-    if (desktop.state() != QProcess::NotRunning) {
-        desktop.kill();
-        desktop.waitForFinished(2000);
+    for (auto *lane : workspaces) {
+        lane->disconnect(this);
+        lane->release();
     }
+    for (auto *process : findChildren<QProcess *>())
+        if (process->state() != QProcess::NotRunning) process->waitForFinished(1500);
+}
+
+void Backend::load() {
+    QFile input(file);
+    QJsonObject data;
+    if (input.exists()) {
+        if (input.open(QIODevice::ReadOnly)) data = QJsonDocument::fromJson(input.readAll()).object();
+        if (data.contains("alpha") || data.contains("beta")) {
+            // Keep the last two-workspace document intact before the first write in the new format.
+            if (!QFile::exists(file + ".v1") && !QFile::copy(file, file + ".v1")) writable = false;
+            for (auto name : {QString("Alpha"), QString("Beta")}) {
+                auto *lane = new Lane(name, this);
+                lane->restore(data[name.toLower()].toObject());
+                observe(lane);
+            }
+        } else if (data["version"].toInt() == 2 && data["workspaces"].isArray()) {
+            for (auto value : data["workspaces"].toArray()) {
+                auto item = value.toObject();
+                QString name = item["name"].toString();
+                if (name.isEmpty() || find(name)) {
+                    writable = false;
+                    continue;
+                }
+                auto *lane = new Lane(name, this);
+                lane->restore(item);
+                observe(lane);
+            }
+        } else
+            writable = false;
+    }
+    if (!writable) warning = tr("Could not load or back up drafts. Saving is disabled.");
+    if (workspaces.isEmpty()) {
+        create("Invitation", tr("Draft a team offsite invitation. Then ask which city."));
+        create("Agenda", tr("Write a half-day offsite agenda. Then ask about start time."));
+    }
+    current = find(data["selected"].toString());
+    if (!current) current = workspaces.first();
 }
 
 void Backend::save() {
-    QJsonObject docs;
-    for (Lane *lane : {&alpha, &beta})
-        docs.insert(lane->name,QJsonObject{{"task",lane->task},{"draft",lane->draft},{"question",lane->question}});
+    if (!writable) return;
+    QJsonArray docs;
+    for (auto *lane : workspaces)
+        docs.append(lane->snapshot());
     QDir().mkpath(QFileInfo(file).absolutePath());
     QSaveFile out(file);
-    auto data = encode(docs);
-    if (!out.open(QIODevice::WriteOnly) || !out.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner)
-        || out.write(data) != data.size() || !out.commit()) {
+    auto data = encode({{"version", 2}, {"selected", current->name}, {"workspaces", docs}});
+    if (!out.open(QIODevice::WriteOnly) || !out.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner) ||
+        out.write(data) != data.size() || !out.commit()) {
         warning = tr("Could not save drafts. %1").arg(out.errorString());
         emit changed();
     }
 }
 
-void Backend::failed(const QString &detail) {
-    warning = tr("Desktop unavailable. %1").arg(detail);
-    alpha.ready = beta.ready = false;
-    for (Lane *lane : {&alpha,&beta})
-        if (lane->busy()) lane->fail(tr("Desktop stopped"));
+void Backend::observe(Lane *lane) {
+    workspaces << lane;
+    if (lane->waiting()) questions << lane;
+    connect(lane, &Lane::edited, &debounce, qOverload<>(&QTimer::start));
+    connect(lane, &Lane::changed, this, [this, lane] {
+        debounce.start();
+        if (lane->waiting() != questions.contains(lane)) {
+            if (lane->waiting())
+                questions.append(lane);
+            else
+                questions.removeAll(lane);
+            emit inboxChanged();
+        }
+        if (lane->paused || !lane->busy())
+            queue.removeAll(lane);
+        else if (!lane->running && !queue.contains(lane))
+            queue << lane;
+        schedule();
+        emit changed();
+    });
+}
+
+void Backend::select(Lane *lane) {
+    if (!workspaces.contains(lane) || current == lane) return;
+    current = lane;
+    debounce.start();
+    emit selectedChanged();
+}
+
+Lane *Backend::find(const QString &name) const {
+    for (Lane *lane : workspaces)
+        if (!lane->name.compare(name, Qt::CaseInsensitive)) return lane;
+    return nullptr;
+}
+
+bool Backend::reject(const QString &message) {
+    feedback = message;
+    emit changed();
+    return false;
+}
+
+bool Backend::rename(Lane *lane, QString name) {
+    name = name.simplified();
+    const auto reserved = QRegularExpression("^(all|both|inbox|pause|sleep|resume|wake|run|start|open|new)$",
+                                             QRegularExpression::CaseInsensitiveOption);
+    if (name.isEmpty() || name.size() > 48 || name.contains(',') || name.contains(':') ||
+        reserved.match(name).hasMatch())
+        return reject(tr("Choose a short name without commas, colons or command words."));
+    if (auto *other = find(name); other && other != lane)
+        return reject(tr("That workspace name is already taken."));
+    lane->name = name;
+    feedback.clear();
+    emit lane->changed();
+    return true;
+}
+
+bool Backend::create(QString name, QString task) {
+    auto *lane = new Lane({}, this);
+    if (!rename(lane, name)) {
+        delete lane;
+        return false;
+    }
+    lane->task = task.trimmed();
+    observe(lane);
+    emit listChanged();
+    select(lane);
+    emit changed();
+    return true;
+}
+
+void Backend::remove(Lane *lane) {
+    if (workspaces.size() <= 1 || !workspaces.contains(lane) || lane->busy()) return;
+    workspaces.removeAll(lane);
+    queue.removeAll(lane);
+    if (questions.removeAll(lane)) emit inboxChanged();
+    if (current == lane) select(workspaces.first());
+    lane->disconnect(this);
+    emit listChanged();
+    lane->deleteLater();
+    debounce.start();
     emit changed();
 }
 
-void Backend::launch() {
-    if (desktop.state() != QProcess::NotRunning) return;
-    warning.clear();
-    const QDir bin(QCoreApplication::applicationDirPath());
-    auto path = bin.absoluteFilePath("../lib/deskchoir/runtime/sandbox");
-    if (!QFileInfo::exists(path)) path = bin.absoluteFilePath("../runtime/sandbox");
-    desktop.start(path, {});
+int Backend::active() const {
+    return std::count_if(workspaces.begin(), workspaces.end(), [](Lane *lane) { return lane->running; });
+}
+
+int Backend::availableSlots() const {
+    int limit = qEnvironmentVariableIntValue("DESKCHOIR_JOBS");
+    if (limit <= 0) limit = qMax(1, QThread::idealThreadCount() / 2);
+    // Reserve memory for the host and model. Never evict an in-flight paragraph.
+    QFile mem("/proc/meminfo");
+    if (mem.open(QIODevice::ReadOnly)) {
+        const auto match = QRegularExpression("MemAvailable:\\s+(\\d+)").match(QString::fromUtf8(mem.readAll()));
+        if (match.hasMatch()) {
+            const qint64 availableMiB = match.captured(1).toLongLong() / 1024;
+            const int additional = int(qMax<qint64>(0, availableMiB - 1536) / 768);
+            limit = qMin(limit, active() + additional);
+        }
+    }
+    return limit;
+}
+
+void Backend::schedule() {
+    if (!queue.isEmpty()) scheduler.start(0);
+}
+
+void Backend::dispatch() {
+    capacity = availableSlots();
+    int free = capacity - active();
+    while (!queue.isEmpty() && free-- > 0) {
+        auto *lane = queue.takeFirst();
+        lane->activate(network, sandbox);
+    }
+    // Retry only if memory pressure leaves all queued workers without a slot.
+    if (!queue.isEmpty() && active() == 0) scheduler.start(3000);
     emit changed();
+}
+
+bool Backend::enqueue(Lane *lane, const QString &message) {
+    if (lane->busy() || lane->paused) return false;
+    lane->problem.clear();
+    lane->pending = true;
+    lane->instruction = message;
+    emit lane->changed();
+    return true;
 }
 
 void Backend::start() {
-    for (Lane *lane : {&alpha,&beta}) {
-        if (!lane->busy() && lane->question.isEmpty() && !lane->task.trimmed().isEmpty()) {
-            launch();
-            lane->generate(network, {});
-        }
-    }
+    feedback.clear();
+    bool started = false;
+    for (auto *lane : workspaces)
+        if (!lane->waiting() && !lane->task.trimmed().isEmpty()) started |= enqueue(lane, {});
+    if (!started) reject(tr("No idle workspace has a task ready."));
 }
 
 bool Backend::submit(QString target, QString message) {
     message = message.trimmed();
-    const auto action = QRegularExpression("^(pause|resume) (alpha|beta|both)[.!]?$", QRegularExpression::CaseInsensitiveOption).match(message);
-    if (action.hasMatch()) {
-        target = action.captured(2).toLower();
-        message = action.captured(1);
-    }
-    const auto prefix = QRegularExpression("^(alpha|beta|both)[:, ]+(.+)$", QRegularExpression::CaseInsensitiveOption).match(message);
-    if (prefix.hasMatch()) {
-        target = prefix.captured(1).toLower();
-        message = prefix.captured(2).trimmed();
-    }
+    feedback.clear();
+    emit changed();
     if (message.isEmpty()) return false;
-    QList<Lane *> chosen;
-    for (Lane *lane : {&alpha, &beta})
-        if (lane->name == target || target == "both") chosen << lane;
-    if (chosen.isEmpty()) return false;
-    const auto control = QRegularExpression("^(pause|resume)[.!]?$", QRegularExpression::CaseInsensitiveOption).match(message);
-    if (control.hasMatch()) {
-        const bool hold = control.captured(1).compare("pause", Qt::CaseInsensitive) == 0;
-        for (Lane *lane : chosen) if (lane->busy() && lane->paused != hold) lane->pause();
+    const auto flags = QRegularExpression::CaseInsensitiveOption;
+    auto add = QRegularExpression("^new workspace (.+?)[.!]?$", flags).match(message);
+    if (add.hasMatch()) {
+        const auto spec = add.captured(1);
+        const auto separator = spec.indexOf(QRegularExpression("[,:]"));
+        if (separator < 0) return create(spec);
+        const auto task = spec.mid(separator + 1).trimmed();
+        if (!create(spec.left(separator), task)) return false;
+        if (!task.isEmpty()) enqueue(current, {});
         return true;
     }
-    for (auto *lane : chosen) if (lane->busy()) return false;
-    launch();
-    for (auto *lane : chosen) lane->generate(network, message);
+
+    // Resolve explicit named commands before interpreting text as a reply.
+    auto action =
+        QRegularExpression("^(pause|sleep|wake|resume|start|run|open) (.+?)[.!]?$", flags).match(message);
+    auto prefix = QRegularExpression("^([^,:]+)[,:]\\s*(.+)$").match(message);
+    if (action.hasMatch() && (find(action.captured(2)) || action.captured(2).toLower() == "all" ||
+                              action.captured(2).toLower() == "both")) {
+        target = action.captured(2);
+        message = action.captured(1);
+    } else if (prefix.hasMatch() && (find(prefix.captured(1).trimmed()) || prefix.captured(1).toLower() == "all" ||
+                                     prefix.captured(1).toLower() == "both")) {
+        target = prefix.captured(1).trimmed();
+        message = prefix.captured(2).trimmed();
+    } else {
+        // Longest match lets "Team trip" coexist with "Team".
+        QString match;
+        for (auto *lane : workspaces)
+            if (lane->name.size() > match.size() && message.startsWith(lane->name + " ", Qt::CaseInsensitive))
+                match = lane->name;
+        if (!match.isEmpty()) {
+            target = match;
+            message = message.mid(match.size()).trimmed();
+        } else if ((action.hasMatch() && action.captured(1).toLower() != "start") || message.startsWith('@')) {
+            return reject(tr("Unknown workspace. Check its name."));
+        }
+    }
+    QList<Lane *> chosen;
+    if (target.toLower() == "all" || (target.toLower() == "both" && workspaces.size() == 2))
+        chosen = workspaces;
+    else if (auto *lane = find(target))
+        chosen << lane;
+    if (chosen.isEmpty()) return reject(tr("Unknown workspace. Check its name."));
+    const auto command = message.toLower().remove(QRegularExpression("[.!]$"));
+    if (command == "open" && chosen.size() == 1) {
+        select(chosen.first());
+        return true;
+    }
+    if (command == "pause" || command == "sleep" || command == "resume" || command == "wake") {
+        for (auto *lane : chosen) {
+            if (command == "pause" || command == "sleep")
+                lane->sleep();
+            else {
+                lane->paused = false;
+                emit lane->changed();
+            }
+        }
+        return true;
+    }
+    if (command == "run" || command == "start") {
+        if (chosen.size() > 1) {
+            start();
+            return feedback.isEmpty();
+        }
+        auto *lane = chosen.first();
+        if (lane->task.trimmed().isEmpty()) return reject(tr("Enter a task first."));
+        if (lane->waiting()) return reject(tr("Answer the pending question first."));
+        message.clear();
+    }
+    for (auto *lane : chosen)
+        if (lane->busy() || lane->paused)
+            return reject(tr("%1 is busy or asleep. Your message is still here.").arg(lane->name));
+    for (auto *lane : chosen)
+        enqueue(lane, message);
     return true;
 }

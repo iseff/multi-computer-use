@@ -8,10 +8,10 @@ ApplicationWindow {
     id: win
     title: "Deskchoir"
     visible: true
-    width: 1080
-    height: 740
+    width: 1210
+    height: 780
     minimumWidth: 790
-    minimumHeight: 570
+    minimumHeight: 630
     color: theme.background
     Material.theme: theme.light ? Material.Light : Material.Dark
     Material.accent: theme.accent
@@ -22,21 +22,59 @@ ApplicationWindow {
     readonly property color line: Qt.alpha(theme.foreground, .16)
     readonly property color surface: Qt.alpha(theme.foreground, .045)
     readonly property bool rtl: Qt.application.layoutDirection === Qt.RightToLeft
-    property string target: "alpha"
-    property bool blocked: false
-    function address(name) {
-        target = name
-        blocked = false
-        command.forceActiveFocus()
+    property bool inboxOpen: false
+    property bool broadcast: false
+    readonly property string target: broadcast ? "all" : backend.selected.name
+    readonly property var colors: [theme.colors.cyan, theme.colors.magenta, theme.colors.green, theme.accent, theme.colors.orange]
+    function choose(lane, focusCommand) {
+        if (!lane) return
+        broadcast = false
+        inboxOpen = false
+        backend.select(lane)
+        const idx = backend.lanes.indexOf(lane)
+        if (idx >= 0) {
+            tiles.positionViewAtIndex(idx, GridView.Contain)
+            sidebar.positionViewAtIndex(idx, ListView.Contain)
+        }
+        if (focusCommand) command.forceActiveFocus()
     }
     function send() {
-        blocked = !backend.submit(target, command.text)
-        if (!blocked) command.clear()
+        if (/^open inbox[.!]?$/i.test(command.text.trim())) {
+            inboxOpen = true
+            command.clear()
+            return
+        }
+        const opening = /^open /i.test(command.text.trim())
+        const previous = backend.selected
+        if (backend.submit(target,command.text)) {
+            command.clear()
+            if (previous !== backend.selected || opening) choose(backend.selected, true)
+        }
     }
-    Shortcut { sequence: "Ctrl+1"; onActivated: win.address("alpha") }
-    Shortcut { sequence: "Ctrl+2"; onActivated: win.address("beta") }
-    Shortcut { sequence: "Ctrl+3"; onActivated: win.address("both") }
+    function showEditor(lane) {
+        form.existing = lane
+        form.error = ""
+        nameInput.text = lane ? lane.name : ""
+        taskInput.text = ""
+        form.open()
+    }
+    Shortcut { sequence: "Ctrl+N"; onActivated: win.showEditor(null) }
+    Shortcut { sequence: "Ctrl+I"; onActivated: win.inboxOpen = !win.inboxOpen }
+    Shortcut { sequence: "Ctrl+0"; onActivated: { win.broadcast = true; command.forceActiveFocus() } }
     Shortcut { sequence: "Ctrl+Return"; onActivated: backend.start() }
+    Shortcut { sequence: "Ctrl+L"; onActivated: command.forceActiveFocus() }
+    Repeater {
+        model: 9
+        delegate: Item {
+            id: shortcutHost
+            required property int index
+            Shortcut {
+                sequence: "Ctrl+" + (shortcutHost.index + 1)
+                enabled: shortcutHost.index < backend.lanes.length
+                onActivated: win.choose(backend.lanes[shortcutHost.index], true)
+            }
+        }
+    }
 
     component Action: Button {
         id: control
@@ -70,14 +108,11 @@ ApplicationWindow {
     component Sheet: Rectangle {
         id: sheet
         required property var lane
-        required property string title
+        readonly property string title: lane.name
         required property color tint
-        Layout.fillHeight: true
-        Layout.fillWidth: true
-        Layout.preferredWidth: 1
         color: win.surface
         radius: Math.max(8, theme.radius)
-        border.color: editor.activeFocus || task.activeFocus ? sheet.tint : win.line
+        border.color: backend.selected === lane && !win.broadcast ? Qt.alpha(sheet.tint,.68) : win.line
         ColumnLayout {
             anchors.fill: parent
             anchors.margins: 18
@@ -85,21 +120,35 @@ ApplicationWindow {
             RowLayout {
                 spacing: 10
                 Rectangle { implicitHeight: 12; implicitWidth: 12; radius: 6; color: sheet.tint }
-                Label { text: sheet.title; font.pixelSize: 20; font.bold: true }
-                Item { Layout.fillWidth: true }
-                Label { color: sheet.lane.busy || sheet.lane.question ? sheet.tint : win.subtle
-                    text: sheet.lane.state; font.pixelSize: 13; elide: Text.ElideRight; Layout.fillWidth: true
-                    horizontalAlignment: Text.AlignRight }
+                Label {
+                    text: sheet.title
+                    textFormat: Text.PlainText
+                    font.pixelSize: 19
+                    font.bold: true
+                    elide: Text.ElideRight
+                    Layout.fillWidth: true
+                    MouseArea { anchors.fill: parent; onClicked: win.choose(sheet.lane, true) }
+                }
                 Action {
-                    text: sheet.lane.busy ? (sheet.lane.paused ? qsTr("Resume") : qsTr("Pause"))
-                          : sheet.lane.question ? qsTr("Reply") : qsTr("Run")
-                    enabled: sheet.lane.busy || task.text.trim().length > 0
+                    text: sheet.lane.paused ? qsTr("Resume") : sheet.lane.busy ? qsTr("Sleep")
+                          : sheet.lane.waiting ? qsTr("Reply") : qsTr("Run")
+                    enabled: sheet.lane.paused || sheet.lane.busy || sheet.lane.waiting || task.text.trim().length > 0
                     onClicked: {
-                        if (sheet.lane.busy) sheet.lane.pause()
-                        else if (sheet.lane.question) win.address(sheet.lane.name)
-                        else backend.submit(sheet.lane.name, "Continue the task.")
+                        if (sheet.lane.waiting && !sheet.lane.paused) win.choose(sheet.lane, true)
+                        else backend.submit(sheet.title, sheet.lane.paused ? "resume" : sheet.lane.busy ? "sleep" : "run")
                     }
                 }
+                Action {
+                    text: "•••"
+                    implicitWidth: 40
+                    Accessible.name: qsTr("Manage workspace")
+                    onClicked: win.showEditor(sheet.lane)
+                }
+            }
+            Label {
+                text: sheet.lane.state
+                color: sheet.lane.busy || sheet.lane.waiting ? sheet.tint : win.subtle
+                font.pixelSize: 13
             }
             Basic.TextArea {
                 id: task
@@ -117,10 +166,12 @@ ApplicationWindow {
                 padding: 10
                 clip: true
                 background: Rectangle { color: theme.background; radius: 6; border.color: task.activeFocus ? sheet.tint : win.line }
-                Component.onCompleted: text = sheet.lane.task
+                property bool loaded: false
+                Component.onCompleted: { text = sheet.lane.task; loaded = true }
+                onActiveFocusChanged: if (activeFocus) { win.broadcast = false; backend.select(sheet.lane) }
                 readOnly: sheet.lane.busy
                 onTextChanged: {
-                    if (sheet.lane.task !== text) {
+                    if (loaded && sheet.lane.task !== text) {
                         sheet.lane.task = text
                         sheet.lane.question = ""
                     }
@@ -154,8 +205,10 @@ ApplicationWindow {
                     selectByMouse: true
                     textFormat: TextEdit.PlainText
                     background: Item {}
-                    Component.onCompleted: text = sheet.lane.draft
-                    onTextChanged: sheet.lane.draft = text
+                    property bool loaded: false
+                    Component.onCompleted: { text = sheet.lane.draft; loaded = true }
+                    onActiveFocusChanged: if (activeFocus) { win.broadcast = false; backend.select(sheet.lane) }
+                    onTextChanged: if (loaded && sheet.lane.draft !== text) sheet.lane.draft = text
                     Connections {
                         target: sheet.lane
                         function onAppend(paragraph) {
@@ -182,12 +235,14 @@ ApplicationWindow {
             }
             ProgressBar {
                 Layout.fillWidth: true
-                visible: sheet.lane.busy && !sheet.lane.paused
+                visible: sheet.lane.running && !sheet.lane.paused
                 indeterminate: visible
                 Material.accent: sheet.tint
             }
             Label {
                 Layout.fillWidth: true
+                maximumLineCount: 3
+                elide: Text.ElideRight
                 text: sheet.lane.problem
                 color: theme.colors.red
                 visible: text.length > 0
@@ -204,12 +259,17 @@ ApplicationWindow {
                     id: question
                     anchors.centerIn: parent
                     width: parent.width - 24
+                    maximumLineCount: 3
+                    elide: Text.ElideRight
                     text: sheet.lane.question
                     textFormat: Text.PlainText
                     wrapMode: Text.Wrap
                     font.pixelSize: 15
                 }
-                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: win.address(sheet.lane.name) }
+                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: {
+                    if (sheet.lane.paused) backend.submit(sheet.title, "resume")
+                    win.choose(sheet.lane, true)
+                } }
             }
         }
     }
@@ -220,43 +280,176 @@ ApplicationWindow {
         LayoutMirroring.childrenInherit: true
         ColumnLayout {
             anchors.fill: parent
-            anchors.margins: 24
-            spacing: 18
+            anchors.margins: 20
+            spacing: 14
             RowLayout {
-                spacing: 14
+                spacing: 12
                 Image { source: "qrc:/deskchoir.svg"; sourceSize.width: 36; sourceSize.height: 36 }
-                Label { text: "Deskchoir"; font.pixelSize: 28; font.bold: true }
+                Label { text: "Deskchoir"; font.pixelSize: 25; font.bold: true }
                 Item { Layout.fillWidth: true }
-                Label { text: backend.ready ? qsTr("Two inputs connected") : qsTr("Local desktop")
-                    color: backend.ready ? theme.colors.green : win.subtle; font.pixelSize: 13 }
-                Label { text: "qwen3:8b"; font.family: "monospace"; color: win.subtle; font.pixelSize: 13 }
+                Label {
+                    text: qsTr("%1 of %2 active  ·  %3 queued").arg(backend.active).arg(backend.capacity).arg(backend.queued)
+                    color: win.subtle
+                    font.pixelSize: 13
+                }
+                Action { text: qsTr("Run all"); onClicked: backend.start() }
                 Action {
-                    objectName: "start"
-                    text: qsTr("Start both")
+                    objectName: "newWorkspace"
+                    text: qsTr("+ New workspace")
                     primary: true
-                    enabled: !backend.alpha.busy && !backend.beta.busy && !backend.alpha.question && !backend.beta.question
-                          && backend.alpha.task.trim().length > 0 && backend.beta.task.trim().length > 0
-                    onClicked: backend.start()
+                    onClicked: win.showEditor(null)
                 }
             }
-            Label { Layout.fillWidth: true; text: backend.warning; visible: text.length > 0
-                color: theme.colors.red; wrapMode: Text.Wrap; textFormat: Text.PlainText }
+            Label { Layout.fillWidth: true; wrapMode: Text.Wrap; textFormat: Text.PlainText
+                visible: text.length > 0; text: backend.warning; color: theme.colors.red }
             RowLayout {
-                spacing: 16
-                Sheet { lane: backend.alpha; title: "Alpha"; tint: theme.colors.cyan }
-                Sheet { lane: backend.beta; title: "Beta"; tint: theme.colors.magenta }
+                Layout.fillHeight: true
+                Layout.fillWidth: true
+                spacing: 14
+                ColumnLayout {
+                    Layout.preferredWidth: 202
+                    Layout.maximumWidth: 202
+                    Layout.fillHeight: true
+                    spacing: 12
+                    Action {
+                        objectName: "inbox"
+                        Layout.fillWidth: true
+                        selected: win.inboxOpen
+                        text: qsTr("Inbox  ·  %1").arg(backend.inbox.length)
+                        onClicked: win.inboxOpen = !win.inboxOpen
+                    }
+                    Label {
+                        text: qsTr("WORKSPACES  ·  %1").arg(backend.lanes.length)
+                        font.pixelSize: 11
+                        font.letterSpacing: 1.3
+                        font.bold: true
+                        color: win.subtle
+                    }
+                    ListView {
+                        id: sidebar
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+                        spacing: 4
+                        clip: true
+                        model: backend.lanes
+                        ScrollBar.vertical: ScrollBar {}
+                        delegate: Rectangle {
+                            id: nav
+                            required property int index
+                            required property var modelData
+                            width: ListView.view.width - 6
+                            height: 59
+                            radius: 7
+                            color: modelData === backend.selected && !win.inboxOpen ? Qt.alpha(theme.accent,.16)
+                                : navMouse.containsMouse ? win.surface : "transparent"
+                            RowLayout {
+                                anchors.fill: parent
+                                anchors.margins: 10
+                                spacing: 10
+                                Rectangle { implicitHeight: 9; implicitWidth: 9; radius: 5; color: win.colors[nav.index % win.colors.length] }
+                                ColumnLayout {
+                                    spacing: 2
+                                    Label { Layout.fillWidth: true; text: nav.modelData.name; textFormat: Text.PlainText
+                                        elide: Text.ElideRight; font.pixelSize: 15; font.bold: true }
+                                    Label { Layout.fillWidth: true; text: nav.modelData.state; font.pixelSize: 12
+                                        color: nav.modelData.waiting ? theme.colors.yellow : win.subtle; elide: Text.ElideRight }
+                                }
+                            }
+                            MouseArea { id: navMouse; anchors.fill: parent; hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor; onClicked: win.choose(nav.modelData, true) }
+                        }
+                    }
+                    Label { text: "qwen3:8b"; font.family: "monospace"; color: win.subtle; font.pixelSize: 13 }
+                    Action {
+                        Layout.fillWidth: true
+                        text: qsTr("Sleep all")
+                        onClicked: backend.submit("all","sleep")
+                    }
+                    Action {
+                        Layout.fillWidth: true
+                        text: qsTr("Resume all")
+                        onClicked: backend.submit("all","resume")
+                    }
+                }
+                GridView {
+                    id: tiles
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    visible: !win.inboxOpen
+                    clip: true
+                    model: backend.lanes
+                    readonly property int columns: Math.max(1, Math.min(count, Math.floor(width/395)))
+                    cellWidth: Math.floor(width/columns)
+                    cellHeight: Math.max(446,height)
+                    ScrollBar.vertical: ScrollBar {}
+                    delegate: Item {
+                        required property int index
+                        required property var modelData
+                        width: tiles.cellWidth
+                        height: tiles.cellHeight
+                        Sheet {
+                            anchors.fill: parent
+                            anchors.rightMargin: 12
+                            anchors.bottomMargin: 6
+                            tint: win.colors[parent.index % win.colors.length]
+                            lane: parent.modelData
+                        }
+                    }
+                }
+                ColumnLayout {
+                    visible: win.inboxOpen
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    Label { text: qsTr("Questions for you"); font.bold: true; font.pixelSize: 22 }
+                    Label { visible: backend.inbox.length === 0; text: qsTr("No questions waiting."); color: win.subtle }
+                    ListView {
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+                        clip: true
+                        spacing: 10
+                        model: backend.inbox
+                        ScrollBar.vertical: ScrollBar {}
+                        delegate: Rectangle {
+                            id: item
+                            required property var modelData
+                            width: ListView.view.width - 12
+                            height: inboxRow.implicitHeight + 32
+                            color: win.surface
+                            border.color: win.line
+                            radius: 8
+                            RowLayout {
+                                id: inboxRow
+                                anchors.fill: parent
+                                anchors.margins: 16
+                                spacing: 20
+                                ColumnLayout {
+                                    Label { text: item.modelData.name; font.bold: true; font.pixelSize: 16
+                                        color: theme.accent; textFormat: Text.PlainText; Layout.fillWidth: true; elide: Text.ElideRight }
+                                    Label { text: item.modelData.question; wrapMode: Text.Wrap; Layout.fillWidth: true; textFormat: Text.PlainText }
+                                }
+                                Action { text: qsTr("Reply"); onClicked: {
+                                    if (item.modelData.paused) backend.submit(item.modelData.name, "resume")
+                                    win.choose(item.modelData, true)
+                                }}
+                            }
+                        }
+                    }
+                }
             }
             RowLayout {
-                spacing: 8
-                Repeater {
-                    model: ["alpha", "beta", "both"]
-                    delegate: Action {
-                        required property string modelData
-                        text: modelData === "alpha" ? "Alpha" : modelData === "beta" ? "Beta" : qsTr("Both")
-                        selected: win.target === modelData
-                        tint: modelData === "alpha" ? theme.colors.cyan : modelData === "beta" ? theme.colors.magenta : theme.accent
-                        onClicked: win.address(modelData)
-                    }
+                spacing: 10
+                Action {
+                    implicitWidth: Math.min(205, Math.max(105,contentItem.implicitWidth + 30))
+                    text: backend.selected.name
+                    contentItem: Label { text: backend.selected.name; elide: Text.ElideRight; textFormat: Text.PlainText
+                        horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter }
+                    selected: !win.broadcast
+                    onClicked: win.choose(backend.selected, true)
+                }
+                Action {
+                    text: qsTr("All")
+                    selected: win.broadcast
+                    onClicked: { win.broadcast = true; command.forceActiveFocus() }
                 }
                 Basic.TextField {
                     id: command
@@ -271,18 +464,87 @@ ApplicationWindow {
                     selectByMouse: true
                     background: Rectangle { radius: 6; color: win.surface; border.color: command.activeFocus ? theme.accent : win.line }
                     onAccepted: if (text.trim().length) win.send()
-                    onTextEdited: win.blocked = false
                 }
                 Action { text: qsTr("Send"); enabled: command.text.trim().length > 0; primary: true; onClicked: win.send() }
             }
             Label {
                 Layout.fillWidth: true
-                text: win.blocked ? qsTr("That worker is busy. Your message is still here.")
-                     : qsTr("Alt+Space to dictate  ·  Ctrl+1 / 2 / 3 to address Alpha, Beta or both  ·  Drafts saved locally")
-                color: win.blocked ? theme.colors.yellow : win.subtle
+                text: backend.feedback || qsTr("Alt+Space to dictate   ·   Ctrl+L to reply   ·   Ctrl+I for inbox   ·   Ctrl+N for a new workspace")
+                color: backend.feedback ? theme.colors.yellow : win.subtle
                 font.pixelSize: 13
+                textFormat: Text.PlainText
                 wrapMode: Text.Wrap
             }
         }
     }
+    Dialog {
+        id: form
+        property var existing: null
+        property string error
+        anchors.centerIn: Overlay.overlay
+        width: 460
+        focus: true
+        modal: true
+        title: existing ? qsTr("Manage workspace") : qsTr("New workspace")
+        onOpened: { nameInput.forceActiveFocus(); nameInput.selectAll() }
+        background: Rectangle { color: theme.background; border.color: win.line; radius: 10 }
+        function apply() {
+            const ok = existing ? backend.rename(existing, nameInput.text) : backend.create(nameInput.text,taskInput.text)
+            if (!ok) { error = backend.feedback; return }
+            close()
+            win.choose(existing || backend.selected, true)
+        }
+        contentItem: ColumnLayout {
+            LayoutMirroring.enabled: win.rtl
+            LayoutMirroring.childrenInherit: true
+            spacing: 14
+            TextField {
+                id: nameInput
+                objectName: "nameInput"
+                Layout.fillWidth: true
+                placeholderText: qsTr("Workspace name")
+                maximumLength: 48
+                onAccepted: form.apply()
+            }
+            TextField {
+                id: taskInput
+                Layout.fillWidth: true
+                visible: !form.existing
+                placeholderText: qsTr("Task (optional)")
+                onAccepted: form.apply()
+            }
+            Action {
+                visible: !!form.existing
+                text: form.existing && form.existing.paused ? qsTr("Resume") : qsTr("Sleep")
+                onClicked: {
+                    backend.submit(form.existing.name, form.existing.paused ? "resume" : "sleep")
+                    form.close()
+                }
+            }
+            Label { text: form.error; visible: text.length > 0; Layout.fillWidth: true; wrapMode: Text.Wrap; color: theme.colors.red }
+            RowLayout {
+                Action {
+                    visible: !!form.existing
+                    enabled: form.existing && !form.existing.busy && backend.lanes.length > 1
+                    text: qsTr("Remove")
+                    onClicked: confirmRemoval.open()
+                }
+                Item { Layout.fillWidth: true }
+                Action { text: qsTr("Cancel"); onClicked: form.close() }
+                Action { text: form.existing ? qsTr("Save") : qsTr("Create"); primary: true; onClicked: form.apply() }
+            }
+        }
+    }
+    Dialog {
+        id: confirmRemoval
+        anchors.centerIn: Overlay.overlay
+        focus: true
+        modal: true
+        width: 420
+        title: qsTr("Remove workspace and draft?")
+        background: Rectangle { color: theme.background; border.color: win.line; radius: 10 }
+        standardButtons: Dialog.Yes | Dialog.Cancel
+        onAccepted: { form.close(); backend.remove(form.existing); form.existing = null }
+    }
+    Component.onCompleted: Qt.callLater(function() { win.choose(backend.selected, false) })
 }

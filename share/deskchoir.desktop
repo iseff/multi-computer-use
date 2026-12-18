@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
 Name=Deskchoir
-Comment=Draft with two local workstreams
+Comment=Manage parallel AI workspaces and answer their questions
 Exec=deskchoir
 Icon=deskchoir
 Terminal=false

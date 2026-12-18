@@ -2,76 +2,109 @@
 
 #include <QJsonObject>
 #include <QNetworkAccessManager>
+#include <QNetworkReply>
 #include <QProcess>
 #include <QTimer>
 
 class Lane : public QObject {
     Q_OBJECT
-    Q_PROPERTY(QString name MEMBER name CONSTANT)
+    Q_PROPERTY(QString name MEMBER name NOTIFY changed)
     Q_PROPERTY(QString state READ state NOTIFY changed)
     Q_PROPERTY(QString question MEMBER question NOTIFY changed)
-    Q_PROPERTY(QString preview MEMBER preview NOTIFY changed)
+    Q_PROPERTY(QString preview MEMBER preview NOTIFY previewChanged)
     Q_PROPERTY(QString problem MEMBER problem NOTIFY changed)
     Q_PROPERTY(QString task MEMBER task NOTIFY edited)
     Q_PROPERTY(QString draft MEMBER draft NOTIFY edited)
     Q_PROPERTY(bool busy READ busy NOTIFY changed)
     Q_PROPERTY(bool paused MEMBER paused NOTIFY changed)
+    Q_PROPERTY(bool running MEMBER running NOTIFY changed)
+    Q_PROPERTY(bool waiting READ waiting NOTIFY changed)
 
 public:
-    explicit Lane(QString id) : name(id) {}
+    explicit Lane(QString title, QObject *parent = nullptr);
+    ~Lane() override;
     QString name, question, preview, problem, task, draft;
     bool paused = false;
-    bool busy() const { return thinking || !lines.isEmpty(); }
+    bool running = false;
+    bool busy() const { return pending || !lines.isEmpty(); }
+    bool waiting() const { return !busy() && !question.isEmpty(); }
     QString state() const;
-    Q_INVOKABLE void pause();
     Q_INVOKABLE void copy() const;
     void acceptPlan(const QJsonObject &result);
-    void generate(QNetworkAccessManager &network, const QString &message);
-    void pump();
     void receive(const QJsonObject &event);
-    void fail(const QString &message);
-    bool ready = false;
+    QJsonObject snapshot() const;
+    void restore(const QJsonObject &data);
 
 signals:
     void changed();
+    void previewChanged();
     void edited();
-    void send(QString text);
     void append(QString text);
 
 private:
+    friend class Backend;
+    void activate(QNetworkAccessManager &network, const QString &program);
+    void generate(QNetworkAccessManager &network);
+    void pump();
+    void fail(const QString &message);
+    void release();
+    void sleep();
     QStringList lines;
-    QString followup;
-    quint64 generation = 0;
-    bool thinking = false;
+    QString followup, instruction;
+    QProcess *desktop = nullptr;
+    QNetworkReply *reply = nullptr;
+    QTimer watchdog;
+    bool pending = false;
+    bool ready = false;
     bool typing = false;
 };
 
 class Backend : public QObject {
     Q_OBJECT
-    Q_PROPERTY(Lane *alpha READ first CONSTANT)
-    Q_PROPERTY(Lane *beta READ second CONSTANT)
+    Q_PROPERTY(QList<Lane *> lanes READ lanes NOTIFY listChanged)
+    Q_PROPERTY(QList<Lane *> inbox READ inbox NOTIFY inboxChanged)
+    Q_PROPERTY(Lane *selected READ selected NOTIFY selectedChanged)
     Q_PROPERTY(QString warning MEMBER warning NOTIFY changed)
-    Q_PROPERTY(bool ready READ ready NOTIFY changed)
+    Q_PROPERTY(QString feedback MEMBER feedback NOTIFY changed)
+    Q_PROPERTY(int active READ active NOTIFY changed)
+    Q_PROPERTY(int queued READ queued NOTIFY changed)
+    Q_PROPERTY(int capacity MEMBER capacity NOTIFY changed)
 public:
-    explicit Backend(QObject *parent = nullptr);
+    explicit Backend(QObject *parent = nullptr, const QString &program = {});
     ~Backend() override;
-    Lane *first() { return &alpha; }
-    Lane *second() { return &beta; }
-    bool ready() const { return alpha.ready; }
+    QList<Lane *> lanes() const { return workspaces; }
+    QList<Lane *> inbox() const { return questions; }
+    Lane *selected() const { return current; }
+    int active() const;
+    int queued() const { return queue.size(); }
+    Q_INVOKABLE bool create(QString name, QString task = {});
+    Q_INVOKABLE bool rename(Lane *lane, QString name);
+    Q_INVOKABLE void remove(Lane *lane);
+    Q_INVOKABLE void select(Lane *lane);
     Q_INVOKABLE bool submit(QString target, QString message);
     Q_INVOKABLE void start();
     Q_INVOKABLE void save();
-    Lane alpha{"alpha"}, beta{"beta"};
-    QString warning;
 
 signals:
     void changed();
+    void listChanged();
+    void inboxChanged();
+    void selectedChanged();
 
 private:
-    void launch();
-    void failed(const QString &detail);
+    void observe(Lane *lane);
+    bool enqueue(Lane *lane, const QString &message);
+    void schedule();
+    int availableSlots() const;
+    void dispatch();
+    void load();
+    Lane *find(const QString &name) const;
+    bool reject(const QString &message);
+    QString file, sandbox, warning, feedback;
+    QList<Lane *> workspaces, questions, queue;
+    Lane *current = nullptr;
+    int capacity = 0;
+    bool writable = true;
     QNetworkAccessManager network;
-    QProcess desktop;
-    QTimer debounce;
-    QString file;
+    QTimer debounce, scheduler;
 };

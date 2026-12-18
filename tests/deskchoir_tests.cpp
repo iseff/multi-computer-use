@@ -1,4 +1,5 @@
 #include <QDir>
+#include <QStandardPaths>
 #include <QFile>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -22,6 +23,21 @@ namespace {
 bool write(const QString &path, const QByteArray &contents) {
     QFile file(path);
     return file.open(QIODevice::WriteOnly) && file.write(contents) == contents.size();
+}
+
+QString fakeDesktop(const QString &dir) {
+    QString path = dir + "/sandbox";
+    write(path,R"(#!/usr/bin/python
+import json, sys, time
+print('{"ready":true}',flush=True)
+for row in sys.stdin:
+    text=json.loads(row)["text"]
+    print(json.dumps(dict(preview=text[:1])),flush=True)
+    time.sleep(.18)
+    print(json.dumps(dict(line=text[:2] if text=="interrupt" else text)),flush=True)
+)");
+    QFile::setPermissions(path,QFileDevice::ReadOwner|QFileDevice::ExeOwner);
+    return path;
 }
 
 int lines(const QString &path) {
@@ -170,55 +186,130 @@ private slots:
     void initTestCase() { QQuickStyle::setStyle("Material"); }
 
 
-    void verifiedLinesAndPauses() {
-        Lane lane("alpha");
-        lane.ready = true;
-        QSignalSpy sent(&lane, &Lane::send);
-        QSignalSpy added(&lane, &Lane::append);
-        lane.acceptPlan({{"lines",QJsonArray{"One.", "Two.", "Where?"}}});
-        QCOMPARE(sent.size(),1);
-        lane.receive({{"preview","On"}});
-        QCOMPARE(lane.preview, QString("On"));
-        QCOMPARE(added.size(),0);
-        lane.pause();
-        lane.receive({{"line","One."}});
-        QCOMPARE(added.size(),1);
-        QCOMPARE(sent.size(),1);
-        QVERIFY(lane.busy());
-        lane.pause();
-        QCOMPARE(sent.size(),2);
-        lane.receive({{"line","Two."}});
-        QCOMPARE(lane.question, QString("Where?"));
-        QVERIFY(!lane.busy());
-        QCOMPARE(added.size(),2);
+    void legacyAndUnlimitedWorkspaces() {
+        QTemporaryDir dir;
+        qputenv("XDG_DATA_HOME",dir.path().toUtf8());
+        const auto data = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+        QVERIFY(QDir().mkpath(data));
+        const auto path = data + "/drafts.json";
+        QVERIFY(write(path,R"({"alpha":{"draft":"mine","question":"Which?"},"beta":{"task":"Help"}})"));
+        Backend backend;
+        QCOMPARE(backend.inbox().size(),1);
+        QCOMPARE(backend.inbox().first()->draft,QString("mine"));
+        QCOMPARE(backend.lanes().last()->task,QString("Help"));
+        QVERIFY(QFile::exists(path+".v1"));
+        for (int i=0; i<75; ++i) QVERIFY(backend.create("Project "+QString::number(i)));
+        QCOMPARE(backend.lanes().size(),77);
+        QVERIFY(!backend.create("PROJECT 1"));
+        QVERIFY(!backend.create("all"));
+        QVERIFY(!backend.create("   "));
+        QVERIFY(backend.rename(backend.selected(),"Another one"));
+        backend.remove(backend.lanes().at(3));
+        backend.save();
+        Backend restored;
+        QCOMPARE(restored.lanes().size(),76);
+        QCOMPARE(restored.selected()->name,QString("Another one"));
+        QCOMPARE(restored.inbox().first()->question,QString("Which?"));
     }
 
-    void interruptedInputDoesNotReplay() {
-        Lane lane("beta");
-        lane.ready = true;
-        QSignalSpy sent(&lane, &Lane::send);
-        QSignalSpy added(&lane, &Lane::append);
-        lane.acceptPlan({{"lines",QJsonArray{"Start.", "Later."}}});
-        lane.receive({{"line","Sta"}});
-        lane.pump();
-        QVERIFY(!lane.problem.isEmpty());
-        QCOMPARE(sent.size(),1);
-        QCOMPARE(added.size(),0);
+    void queueSleepsAndResumes() {
+        QTemporaryDir dir;
+        qputenv("XDG_DATA_HOME",dir.path().toUtf8());
+        qputenv("DESKCHOIR_JOBS","1");
+        Backend backend(nullptr, fakeDesktop(dir.path()));
+        QVERIFY(backend.create("Third"));
+        auto lanes=backend.lanes();
+        for (auto *lane : lanes)
+            lane->acceptPlan({{"lines",QJsonArray{lane->name, "End.", "Where?"}}});
+        QCOMPARE(backend.queued(),3);
+        QTRY_COMPARE(backend.active(),1);
+        QTRY_VERIFY(!lanes[0]->preview.isEmpty());
+        QVERIFY(backend.submit("Third","Sleep Invitation"));
+        QVERIFY(backend.submit("Third","Pause Third"));
+        QTRY_COMPARE(backend.active(),0);
+        QCOMPARE(lanes[0]->draft,QString("Invitation"));
+        QCOMPARE(lanes[1]->draft,QString("Agenda\n\nEnd."));
+        QCOMPARE(lanes[2]->draft,QString());
+        QCOMPARE(backend.inbox().size(),1);
+        backend.save();
+        Backend restored(nullptr,fakeDesktop(dir.path()));
+        QCOMPARE(restored.active(),0);
+        QCOMPARE(restored.queued(),0);
+        QVERIFY(restored.lanes().first()->paused);
+        QVERIFY(restored.submit("Agenda","Resume all"));
+        QCOMPARE(restored.queued(),2);
+        QTRY_COMPARE(restored.inbox().size(),3);
+        QCOMPARE(restored.active(),0);
+        QCOMPARE(restored.lanes().first()->draft,QString("Invitation\n\nEnd."));
+        QCOMPARE(restored.lanes().last()->draft,QString("Third\n\nEnd."));
+        qunsetenv("DESKCHOIR_JOBS");
+    }
+
+    void drainManyWorkspaces() {
+        QTemporaryDir dir;
+        qputenv("XDG_DATA_HOME",dir.path().toUtf8());
+        qputenv("DESKCHOIR_JOBS","3");
+        Backend backend(nullptr,fakeDesktop(dir.path()));
+        for (int i=0;i<10;i++) QVERIFY(backend.create("Worker "+QString::number(i)));
+        int peak = 0;
+        connect(&backend,&Backend::changed,this,[&]{ peak = qMax(peak,backend.active()); });
+        for (auto *lane:backend.lanes())
+            lane->acceptPlan({{"lines",QJsonArray{lane->name}}});
+        QCOMPARE(backend.queued(),12);
+        QTRY_VERIFY(backend.queued()==0 && backend.active()==0);
+        QCOMPARE(peak,3);
+        for (auto *lane:backend.lanes()) QCOMPARE(lane->draft,lane->name);
+        qunsetenv("DESKCHOIR_JOBS");
+    }
+
+    void failureIsLocal() {
+        QTemporaryDir dir;
+        qputenv("XDG_DATA_HOME",dir.path().toUtf8());
+        Backend backend(nullptr,fakeDesktop(dir.path()));
+        auto *bad = backend.lanes().first();
+        auto *good = backend.lanes().last();
+        bad->acceptPlan({{"lines",QJsonArray{"interrupt", "Later."}}});
+        good->acceptPlan({{"lines",QJsonArray{"Done."}}});
+        QTRY_VERIFY(!bad->problem.isEmpty());
+        QTRY_COMPARE(good->draft,QString("Done."));
+        QCOMPARE(bad->draft,QString());
+        QCOMPARE(backend.active(),0);
+        QCOMPARE(backend.queued(),0);
+    }
+
+    void ordinaryAnswersStayPrivate() {
+        QTemporaryDir dir;
+        qputenv("XDG_DATA_HOME",dir.path().toUtf8());
+        Backend backend;
+        QVERIFY(backend.submit("Agenda","All attendees can stay for lunch."));
+        QCOMPARE(backend.queued(),1);
+        QVERIFY(backend.selected() != backend.lanes().last());
+        QVERIFY(backend.lanes().last()->busy());
     }
 
     void voiceTargetsStayIndependent() {
         QTemporaryDir dir;
-        qputenv("XDG_DATA_HOME", dir.path().toLocal8Bit());
+        qputenv("XDG_DATA_HOME",dir.path().toUtf8());
         Backend backend;
-        for (Lane *lane : {backend.first(),backend.second()})
-            lane->acceptPlan({{"lines",QJsonArray{"A."}}});
-        QVERIFY(backend.submit("alpha", "Pause Beta."));
-        QVERIFY(!backend.alpha.paused && backend.beta.paused);
-        QVERIFY(backend.submit("beta", "Alpha, pause"));
-        QVERIFY(backend.alpha.paused);
-        QVERIFY(backend.submit("alpha", "Resume both"));
-        QVERIFY(!backend.alpha.paused && !backend.beta.paused);
-        QVERIFY(!backend.submit("both", "Continue"));
+        QVERIFY(backend.submit("Agenda","New workspace Trip"));
+        QVERIFY(backend.submit("Trip","New workspace Trip budget"));
+        auto *budget = backend.selected();
+        QVERIFY(backend.submit("Trip","Pause Trip budget."));
+        QVERIFY(budget->paused);
+        QVERIFY(!backend.lanes()[2]->paused);
+        QVERIFY(backend.submit("Trip", "Agenda, sleep"));
+        QVERIFY(backend.lanes()[1]->paused);
+        QVERIFY(!backend.submit("Trip","Resume missing"));
+        QVERIFY(backend.submit("Trip","Resume all"));
+        for (auto *lane : backend.lanes()) QVERIFY(!lane->paused);
+        QVERIFY(backend.submit("Trip","Trip budget, use 200"));
+        QVERIFY(budget->busy());
+        QVERIFY(!backend.lanes()[2]->busy());
+        QVERIFY(!backend.submit("all","More suggestions"));
+        QCOMPARE(backend.queued(),1);
+        QVERIFY(backend.submit("Trip","New workspace Logistics, plan dinner."));
+        QCOMPARE(backend.selected()->task,QString("plan dinner"));
+        QCOMPARE(backend.queued(),2);
     }
 
     void themeFallsBack() {
@@ -415,7 +506,7 @@ private slots:
         QCoreApplication::installTranslator(&translator);
         Theme theme(dir.path());
         qputenv("XDG_DATA_HOME", dir.path().toLocal8Bit());
-        Backend backend;
+        Backend backend(nullptr,fakeDesktop(dir.path()));
 
         QQmlApplicationEngine engine;
         QStringList warnings;
@@ -434,25 +525,34 @@ private slots:
         window->requestActivate();
         QVERIFY(QTest::qWaitForWindowActive(window));
 
-        auto *alpha = item(window->contentItem(), "alphaEditor");
-        auto *beta = item(window->contentItem(), "betaEditor");
+        auto *alpha = item(window->contentItem(), "InvitationEditor");
+        auto *beta = item(window->contentItem(), "AgendaEditor");
         auto *cmd = item(window->contentItem(), "command");
         QVERIFY(alpha && beta && cmd);
         alpha->forceActiveFocus();
         for (auto k : {Qt::Key_M, Qt::Key_I, Qt::Key_N, Qt::Key_E}) QTest::keyClick(window, k);
         QTest::keyClick(window, Qt::Key_Left);
-        emit backend.alpha.append("verified");
+        backend.lanes().first()->acceptPlan({{"lines",QJsonArray{"verified"}}});
+        QTRY_VERIFY(!backend.lanes().first()->busy());
         QCOMPARE(alpha->property("text").toString(), QString("mine\n\nverified"));
         QCOMPARE(alpha->property("cursorPosition").toInt(), 3);
-        QCOMPARE(backend.alpha.draft, QString("mine\n\nverified"));
-        QCOMPARE(backend.beta.draft, QString());
+        QCOMPARE(backend.lanes().first()->draft, QString("mine\n\nverified"));
+        QCOMPARE(backend.lanes().last()->draft, QString());
         QTest::keyClick(window, Qt::Key_2, Qt::ControlModifier);
         QTRY_VERIFY(cmd->hasActiveFocus());
-        QCOMPARE(window->property("target").toString(), QString("beta"));
-        QVERIFY(!backend.submit("alpha", "  "));
+        QCOMPARE(window->property("target").toString(), QString("Agenda"));
+        QVERIFY(!backend.submit("Invitation", "  "));
+        QTest::keyClick(window, Qt::Key_I, Qt::ControlModifier);
+        QTRY_VERIFY(window->property("inboxOpen").toBool());
+        QTest::keyClick(window, Qt::Key_N, Qt::ControlModifier);
+        QTest::qWait(400);
+        for (auto k : {Qt::Key_W, Qt::Key_E, Qt::Key_B}) QTest::keyClick(window, k);
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_COMPARE(backend.lanes().size(),3);
+        QCOMPARE(backend.selected()->name,QString("web"));
         backend.save();
         Backend restored;
-        QCOMPARE(restored.alpha.draft, backend.alpha.draft);
+        QCOMPARE(restored.lanes().first()->draft, backend.lanes().first()->draft);
 
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
         QCoreApplication::removeTranslator(&translator);
