@@ -3,7 +3,7 @@
 # Wayland socket, home, D-Bus session, network, keyboard or pointer devices.
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
-render=${DUET_RENDER_NODE:-/dev/dri/renderD128}
+render=${DESKCHOIR_RENDER_NODE:-/dev/dri/renderD128}
 [[ $render =~ ^/dev/dri/renderD[0-9]+$ && -c $render ]] || { echo 'No render node' >&2; exit 1; }
 exec bwrap --die-with-parent --unshare-all --ro-bind /usr /usr --ro-bind /etc /etc \
     --ro-bind /sys /sys --symlink usr/lib /lib --symlink usr/bin /bin --dev /dev \
@@ -14,5 +14,5 @@ exec bwrap --die-with-parent --unshare-all --ro-bind /usr /usr --ro-bind /etc /e
     --setenv USER "$(id -un)" --setenv XDG_RUNTIME_DIR /run/private \
     --setenv LIBSEAT_BACKEND noop --setenv AQ_DRM_DEVICES /dev/dri/none \
     --setenv XDG_CURRENT_DESKTOP Hyprland --setenv HYPRLAND_NO_SD_NOTIFY 1 \
-    --setenv PYTHONPATH /deps --setenv DUET_RENDER_NODE "$render" \
+    --setenv PYTHONPATH /deps --setenv DESKCHOIR_RENDER_NODE "$render" \
     dbus-run-session -- python -u /app/desktop.py

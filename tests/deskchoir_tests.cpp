@@ -163,7 +163,7 @@ QMap<QString, bool> translatables(const QString &folder, QStringList *problems) 
 
 } // namespace
 
-class DuetTests : public QObject {
+class DeskchoirTests : public QObject {
     Q_OBJECT
 
 private slots:
@@ -459,5 +459,5 @@ private slots:
     }
 };
 
-QTEST_MAIN(DuetTests)
-#include "duet_tests.moc"
+QTEST_MAIN(DeskchoirTests)
+#include "deskchoir_tests.moc"

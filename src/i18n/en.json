@@ -24,7 +24,7 @@
   "Needs you": "Needs you",
   "Ready": "Ready",
   "Up to date": "Up to date",
-  "Input interrupted. Reopen Duet to retry. %1": "Input interrupted. Reopen Duet to retry. %1",
+  "Input interrupted. Reopen Deskchoir to retry. %1": "Input interrupted. Reopen Deskchoir to retry. %1",
   "Check Ollama and qwen3:8b. %1": "Check Ollama and qwen3:8b. %1",
   "Only short English paragraphs can be typed. Try a shorter request.": "Only short English paragraphs can be typed. Try a shorter request.",
   "Empty model response. Try a more specific request.": "Empty model response. Try a more specific request.",

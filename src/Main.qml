@@ -6,7 +6,7 @@ import QtQuick.Controls.Basic as Basic
 
 ApplicationWindow {
     id: win
-    title: "Duet"
+    title: "Deskchoir"
     visible: true
     width: 1080
     height: 740
@@ -224,8 +224,8 @@ ApplicationWindow {
             spacing: 18
             RowLayout {
                 spacing: 14
-                Image { source: "qrc:/duet.svg"; sourceSize.width: 36; sourceSize.height: 36 }
-                Label { text: "Duet"; font.pixelSize: 28; font.bold: true }
+                Image { source: "qrc:/deskchoir.svg"; sourceSize.width: 36; sourceSize.height: 36 }
+                Label { text: "Deskchoir"; font.pixelSize: 28; font.bold: true }
                 Item { Layout.fillWidth: true }
                 Label { text: backend.ready ? qsTr("Two inputs connected") : qsTr("Local desktop")
                     color: backend.ready ? theme.colors.green : win.subtle; font.pixelSize: 13 }

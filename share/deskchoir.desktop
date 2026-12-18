@@ -1,9 +1,9 @@
 [Desktop Entry]
 Type=Application
-Name=Duet
+Name=Deskchoir
 Comment=Draft with two local workstreams
-Exec=duet
-Icon=duet
+Exec=deskchoir
+Icon=deskchoir
 Terminal=false
 Categories=Utility;
-StartupWMClass=duet
+StartupWMClass=deskchoir

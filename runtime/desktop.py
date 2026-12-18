@@ -30,7 +30,7 @@ class Pad:
             server.settimeout(10)
             server.bind(path)
             server.listen()
-            window = session.spawn('duet-' + name, 'python', '/app/pad.py', path)
+            window = session.spawn('deskchoir-' + name, 'python', '/app/pad.py', path)
             self.reader, _ = server.accept()
         self.reader.settimeout(2)
         self.driver = Driver(Path('/deps/usr/lib/cua-driver/cua-driver'), session)
@@ -74,11 +74,14 @@ class Pad:
 
 def main():
     env = dict(os.environ, WLR_BACKENDS='headless', WLR_LIBINPUT_NO_DEVICES='1',
-               WLR_RENDER_DRM_DEVICE=os.environ['DUET_RENDER_NODE'], WLR_RENDERER='gles2',
+               WLR_RENDER_DRM_DEVICE=os.environ['DESKCHOIR_RENDER_NODE'], WLR_RENDERER='gles2',
                LD_PRELOAD='/deps/parent.so')
     Path('sway.cfg').write_text('output * resolution 1600x1000\n')
     parent = subprocess.Popen(['sway', '-c', '/out/sway.cfg'], env=env, stdout=sys.stderr)
     session = Session(Path('/out'))
+    # Avoid moving the targets during the first background keystrokes.
+    with session.config.open('a') as config:
+        config.write('hl.config({ animations = { enabled = false } })\n')
     pads = {}
     try:
         wait_for(lambda: Path('/run/private/wayland-1').is_socket(), 8, 'Headless Sway failed')
@@ -88,7 +91,7 @@ def main():
             raise RuntimeError(f'Incompatible plugin. Rebuild with bin/prepare. {checks}')
         for name in ('alpha', 'beta'):
             pads[name] = Pad(session, name)
-        session.spawn('duet-foreground', 'sleep', 'infinity')
+        session.spawn('deskchoir-foreground', 'sleep', 'infinity')
         time.sleep(.5)
         emit(ready=True)
         with ThreadPoolExecutor(max_workers=2) as pool:

@@ -24,7 +24,7 @@
   "Needs you": "Afventer svar",
   "Ready": "Klar",
   "Up to date": "Opdateret",
-  "Input interrupted. Reopen Duet to retry. %1": "Input afbrudt. Genåbn Duet for at prøve igen. %1",
+  "Input interrupted. Reopen Deskchoir to retry. %1": "Input afbrudt. Genåbn Deskchoir for at prøve igen. %1",
   "Check Ollama and qwen3:8b. %1": "Tjek Ollama og qwen3:8b. %1",
   "Only short English paragraphs can be typed. Try a shorter request.": "Kun korte engelske afsnit understøttes. Prøv en kortere besked.",
   "Empty model response. Try a more specific request.": "Tomt svar. Prøv en mere specifik anmodning.",

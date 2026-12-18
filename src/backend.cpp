@@ -72,7 +72,7 @@ void Lane::receive(const QJsonObject &event) {
     }
     preview.clear();
     if (event.contains("error") || event["line"].toString() != lines.first()) {
-        fail(tr("Input interrupted. Reopen Duet to retry. %1").arg(event["error"].toString()));
+        fail(tr("Input interrupted. Reopen Deskchoir to retry. %1").arg(event["error"].toString()));
         return;
     }
     typing = false;
@@ -229,7 +229,7 @@ void Backend::launch() {
     if (desktop.state() != QProcess::NotRunning) return;
     warning.clear();
     const QDir bin(QCoreApplication::applicationDirPath());
-    auto path = bin.absoluteFilePath("../lib/duet/runtime/sandbox");
+    auto path = bin.absoluteFilePath("../lib/deskchoir/runtime/sandbox");
     if (!QFileInfo::exists(path)) path = bin.absoluteFilePath("../runtime/sandbox");
     desktop.start(path, {});
     emit changed();

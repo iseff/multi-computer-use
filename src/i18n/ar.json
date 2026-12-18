@@ -24,7 +24,7 @@
   "Needs you": "بانتظارك",
   "Ready": "جاهز",
   "Up to date": "محدّث",
-  "Input interrupted. Reopen Duet to retry. %1": "انقطع الإدخال. أعد فتح Duet للمحاولة من جديد. %1",
+  "Input interrupted. Reopen Deskchoir to retry. %1": "انقطع الإدخال. أعد فتح Deskchoir للمحاولة من جديد. %1",
   "Check Ollama and qwen3:8b. %1": "تحقق من Ollama وqwen3:8b. %1",
   "Only short English paragraphs can be typed. Try a shorter request.": "يمكن كتابة فقرات إنجليزية قصيرة فقط. جرب طلباً أقصر.",
   "Empty model response. Try a more specific request.": "الرد فارغ. جرب طلباً أكثر تحديداً.",

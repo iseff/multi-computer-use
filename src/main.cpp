@@ -1,4 +1,4 @@
-// Duet keeps the visible editors outside the private compositor.
+// Deskchoir keeps the visible editors outside the private compositor.
 
 #include <QGuiApplication>
 #include <QIcon>
@@ -16,14 +16,14 @@
 
 int main(int argc, char *argv[]) {
     QGuiApplication app(argc, argv);
-    app.setApplicationName("duet");
+    app.setApplicationName("deskchoir");
     app.setApplicationVersion("0.1.0");
 
-    // Matches the window to duet.desktop, so the compositor (Wayland app_id)
+    // Matches the window to deskchoir.desktop, so the compositor (Wayland app_id)
     // and the launcher pick up the installed icon. The compiled-in copy covers
     // a run from build/, and needs qt6-svg's icon engine.
-    app.setDesktopFileName("duet");
-    app.setWindowIcon(QIcon::fromTheme("duet", QIcon(":/duet.svg")));
+    app.setDesktopFileName("deskchoir");
+    app.setWindowIcon(QIcon::fromTheme("deskchoir", QIcon(":/deskchoir.svg")));
 
     QQuickStyle::setStyle("Material");
 
