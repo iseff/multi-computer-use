@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Duet
+Comment=Draft with two local workstreams
+Exec=duet
+Icon=duet
+Terminal=false
+Categories=Utility;
+StartupWMClass=duet

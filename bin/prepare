@@ -1,0 +1,38 @@
+#!/bin/bash
+# Build the experimental plugin for these exact headers. Never load it on the host.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+mkdir -p .runtime
+out="$PWD/.runtime"
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+ref=e3074163fb2cf10deaa868175044567357d36eab
+if [[ -n "${CUA_SOURCE:-}" ]]; then
+  src=$(realpath "$CUA_SOURCE")
+else
+  src="$tmp/cua"
+  git init -q "$src"
+  git -C "$src" remote add origin https://github.com/trycua/cua.git
+  git -C "$src" sparse-checkout set libs/cua-driver/hyprland-plugin
+  git -C "$src" fetch --depth=1 --filter=blob:none origin "$ref"
+  git -C "$src" checkout -q --detach FETCH_HEAD
+fi
+[[ $(git -C "$src" rev-parse HEAD) == "$ref" ]] || { echo "Expected Cua $ref" >&2; exit 1; }
+plugin="$src/libs/cua-driver/hyprland-plugin"
+cmake -S "$plugin" -B "$tmp/build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCUA_HYPRLAND_INPUT=ON -DCUA_HYPRLAND_EXPECTED_VERSION="$(pkg-config --modversion hyprland)"
+cmake --build "$tmp/build" -j3
+ctest --test-dir "$tmp/build" --output-on-failure
+# Keep upstream's PID-based discovery and ABI checks. Use a private parent socket.
+sed 's/env.pop("WAYLAND_DISPLAY", None)/env["WAYLAND_DISPLAY"] = "wayland-1"/' \
+  "$plugin/requalify/headless.py" >"$out/headless.py"
+cp "$src/LICENSE.md" "$out/CUA-LICENSE.md"
+cp "$tmp/build/cua-hyprland-plugin.so" "$out/"
+cc -O2 -shared -fPIC runtime/parent.c -o "$out/parent.so" -ldl
+read -r hash url < <(pacman -Sp --print-format '%h %l' cua-driver-bin | grep '/cua-driver-bin-')
+archive=${CUA_PACKAGE:-"$tmp/cua.pkg"}
+if [[ ! -f "$archive" ]]; then
+  curl --fail --location "$url" -o "$archive"
+fi
+echo "$hash  $archive" | sha256sum -c -
+bsdtar -xf "$archive" -C "$out" usr/lib/cua-driver/
