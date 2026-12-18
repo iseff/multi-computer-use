@@ -43,6 +43,7 @@ QString Lane::state() const {
     if (paused) return typing ? tr("Finishing paragraph") : tr("Sleeping");
     if (!problem.isEmpty()) return tr("Check input");
     if (busy() && !running) return tr("Queued");
+    if (choosing()) return tr("Choosing app");
     if (app != "Draft") {
         if (pending) return screen.isEmpty() ? tr("Starting desktop") : tr("Working");
         if (waiting()) return tr("Needs you");
@@ -74,8 +75,8 @@ void Lane::input(const QJsonObject &event) {
 }
 
 void Lane::stop() {
-    if (app == "Draft") return;
-    if (pending) report = tr("Stopped. Check any partial results in the folder.");
+    if (app == "Draft" && !choosing()) return;
+    if (pending && !choosing()) report = tr("Stopped. Check any partial results in the folder.");
     pending = paused = false;
     instruction.clear();
     release();
@@ -118,6 +119,7 @@ QJsonObject Lane::snapshot() const {
             {"question", question},
             {"sleeping", paused},
             {"pending", pending},
+            {"choosing", choosing()},
             {"instruction", instruction},
             {"lines", QJsonArray::fromStringList(lines)},
             {"followup", followup}};
@@ -138,7 +140,7 @@ void Lane::restore(const QJsonObject &data) {
     for (auto v : data["lines"].toArray())
         lines << v.toString();
     // A GUI action may already have committed before a crash. Never replay it automatically.
-    if (app != "Draft" && pending) {
+    if (app != "Draft" && pending && !data["choosing"].toBool()) {
         pending = false;
         problem = tr("Interrupted. Check the workspace before running again.");
     }
@@ -197,6 +199,41 @@ void Lane::fail(const QString &message) {
 
 void Lane::activate(QNetworkAccessManager &network, const QString &program) {
     running = true;
+    // A restored batch of draft paragraphs already has a destination.
+    if (!pending) {
+        openDesktop(network, program);
+        return;
+    }
+
+    const auto system = QStringLiteral(
+        "Choose the one application needed for the requested outcome. "
+        "Browser reads or researches public web pages in Chromium, including requests missing a URL. "
+        "Calc creates spreadsheets, budgets and data tables in LibreOffice. "
+        "Files creates folders and organizes or moves documents in Folio. "
+        "Draft writes or edits prose, messages and notes. A mention of a file or URL alone does not "
+        "require opening it. Interpret a reply in the context of the previous question. "
+        "A new instruction takes priority over the original task. Only return the app name as JSON.");
+    const QJsonObject context{{"task", task}, {"previous_question", question},
+                              {"instruction_or_answer", instruction}};
+    const QJsonArray apps{"Browser", "Calc", "Files", "Draft"};
+    const QJsonObject choice{{"type", "string"}, {"enum", apps}};
+    const QJsonObject schema{{"type", "object"}, {"required", QJsonArray{"app"}},
+                             {"properties", QJsonObject{{"app", choice}}}};
+    askModel(network, system, context, schema, [this, &network, program, apps](const QJsonObject &result) {
+        const auto selected = result["app"];
+        if (!apps.contains(selected)) {
+            fail(tr("The model did not choose a supported app. Try again."));
+            return;
+        }
+        app = selected.toString();
+        report.clear();
+        if (app != "Draft") question.clear();
+        openDesktop(network, program);
+    });
+    emit changed();
+}
+
+void Lane::openDesktop(QNetworkAccessManager &network, const QString &program) {
     desktop = new QProcess(this);
     connect(desktop, &QProcess::readyReadStandardOutput, this, [this] {
         while (desktop && desktop->canReadLine()) {
@@ -284,30 +321,39 @@ void Lane::generate(QNetworkAccessManager &network) {
                               {"draft", draft.right(6000)},
                               {"previous_question", question},
                               {"instruction_or_answer", instruction}};
-    const QJsonArray chat{QJsonObject{{"role", "system"}, {"content", system}},
-                          QJsonObject{{"role", "user"}, {"content", QString::fromUtf8(encode(context))}}};
     const QJsonObject string{{"type", "string"}};
     const QJsonObject schema{
         {"type", "object"},
         {"required", QJsonArray{"lines", "question"}},
         {"properties", QJsonObject{{"lines", QJsonObject{{"type", "array"}, {"items", string}, {"maxItems", 3}}},
                                    {"question", string}}}};
+    askModel(network, system, context, schema, [this](const QJsonObject &result) {
+        pending = false;
+        instruction.clear();
+        acceptPlan(result);
+    });
+}
+
+void Lane::askModel(QNetworkAccessManager &network, const QString &system, const QJsonObject &context,
+                    const QJsonObject &schema, std::function<void(const QJsonObject &)> accept) {
+    const QJsonArray chat{QJsonObject{{"role", "system"}, {"content", system}},
+                          QJsonObject{{"role", "user"}, {"content", QString::fromUtf8(encode(context))}}};
     QNetworkRequest req(QUrl("http://127.0.0.1:11434/api/chat"));
     req.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
-    req.setTransferTimeout(120000);
+    req.setTransferTimeout(240000);
     req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
     reply = network.post(req, encode({{"model", "qwen3:8b"},
                                       {"messages", chat},
                                       {"format", schema},
                                       {"think", false},
                                       {"stream", false},
-                                      {"options", QJsonObject{{"num_predict", 420}, {"temperature", 0.4}}}}));
-    connect(reply, &QNetworkReply::finished, this, [this, response = reply] {
+                                      {"options", QJsonObject{{"num_predict", choosing() ? 32 : 420},
+                                                              {"temperature", choosing() ? 0.0 : 0.4},
+                                                              {"num_thread", 5}}}}));
+    connect(reply, &QNetworkReply::finished, this, [this, response = reply, accept = std::move(accept)] {
         response->deleteLater();
         if (reply != response) return;
         reply = nullptr;
-        pending = false;
-        instruction.clear();
         if (response->error() != QNetworkReply::NoError) {
             fail(tr("Check Ollama and qwen3:8b. %1").arg(response->errorString()));
             return;
@@ -315,7 +361,7 @@ void Lane::generate(QNetworkAccessManager &network) {
         const auto body = QJsonDocument::fromJson(response->readAll()).object();
         const auto content = body["message"].toObject()["content"].toString();
         const auto result = QJsonDocument::fromJson(content.toUtf8()).object();
-        acceptPlan(result);
+        accept(result);
     });
 }
 
@@ -345,8 +391,9 @@ void Lane::acceptPlan(const QJsonObject &result) {
     pump();
 }
 
-Backend::Backend(QObject *parent, const QString &program) : QObject(parent), sandbox(program) {
-    network.setProxy(QNetworkProxy::NoProxy);
+Backend::Backend(QObject *parent, const QString &program, QNetworkAccessManager *model)
+    : QObject(parent), sandbox(program), network(model ? model : new QNetworkAccessManager(this)) {
+    network->setProxy(QNetworkProxy::NoProxy);
     if (sandbox.isEmpty()) {
         const QDir bin(QCoreApplication::applicationDirPath());
         sandbox = bin.absoluteFilePath("../lib/deskchoir/runtime/sandbox");
@@ -487,9 +534,6 @@ bool Backend::create(QString name, QString task) {
         return false;
     }
     lane->task = task.trimmed();
-    if (task.contains("https://")) lane->app = "Browser";
-    else if (task.contains(QRegularExpression("(?i)\\b(spreadsheet|calc|workbook)\\b"))) lane->app = "Calc";
-    else if (task.contains(QRegularExpression("(?i)\\b(folder|folders|files|folio)\\b"))) lane->app = "Files";
     observe(lane);
     emit listChanged();
     select(lane);
@@ -499,13 +543,12 @@ bool Backend::create(QString name, QString task) {
 
 void Backend::examples() {
     Lane *first = nullptr;
-    auto example = [&](const QString &title, const QString &app, const QString &task) {
+    auto example = [&](const QString &title, const QString &task, bool addTicket = false) {
         QString name = title;
         for (int i = 2; find(name); ++i) name = title + " " + QString::number(i);
         if (!create(name, task)) return;
         if (!first) first = current;
-        current->app = app;
-        if (app == "Files") {
+        if (addTicket) {
             QDir().mkpath(current->folder());
             QFile sample(current->folder() + "/ticket.txt");
             if (!sample.open(QIODevice::NewOnly | QIODevice::WriteOnly)) {
@@ -516,9 +559,9 @@ void Backend::examples() {
         }
         enqueue(current, {});
     };
-    example(tr("Flights"), "Browser", tr("Which airlines fly nonstop between Detroit and Boston according to https://www.flightsfrom.com/DTW-BOS ?"));
-    example(tr("Budget"), "Calc", tr("Create a spreadsheet with Item and Cost columns. Put Train 120 and Hotel 300 on separate rows."));
-    example(tr("Documents"), "Files", tr("Move ticket.txt into a new Travel folder."));
+    example(tr("Flights"), tr("Which airlines fly nonstop between Detroit and Boston according to https://www.flightsfrom.com/DTW-BOS ?"));
+    example(tr("Budget"), tr("Create a spreadsheet with Item and Cost columns. Put Train 120 and Hotel 300 on separate rows."));
+    example(tr("Documents"), tr("Move ticket.txt into a new Travel folder."), true);
     if (first) select(first);
 }
 
@@ -572,7 +615,7 @@ void Backend::dispatch() {
     int free = capacity - active();
     while (!queue.isEmpty() && free-- > 0) {
         auto *lane = queue.takeFirst();
-        lane->activate(network, sandbox);
+        lane->activate(*network, sandbox);
     }
     // Retry only if memory pressure leaves all queued workers without a slot.
     if (!queue.isEmpty() && active() == 0) scheduler.start(3000);
@@ -582,10 +625,6 @@ void Backend::dispatch() {
 bool Backend::enqueue(Lane *lane, const QString &message) {
     if (lane->busy() || lane->paused || lane->joined) return false;
     if (lane->running) lane->release();
-    if (lane->app != "Draft") {
-        lane->report.clear();
-        lane->question.clear();
-    }
     lane->problem.clear();
     lane->pending = true;
     lane->instruction = message;

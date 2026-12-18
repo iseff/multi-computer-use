@@ -56,7 +56,6 @@ ApplicationWindow {
         form.error = ""
         nameInput.text = lane ? lane.name : ""
         taskInput.text = ""
-        application.currentIndex = lane ? application.model.indexOf(lane.app) : 0
         form.open()
     }
     Shortcut { sequence: "Ctrl+Shift+D"; onActivated: { backend.examples(); win.choose(backend.selected, false) } }
@@ -107,6 +106,18 @@ ApplicationWindow {
         }
     }
 
+    // Data URLs load asynchronously. Keep the previous texture until the
+    // replacement has decoded, including when the same lane has two views.
+    component DesktopImage: Image {
+        cache: false
+        retainWhileLoading: true
+        fillMode: Image.PreserveAspectFit
+        Layout.fillHeight: true
+        Layout.fillWidth: true
+        Layout.minimumHeight: 0
+        Layout.minimumWidth: 0
+    }
+
     Component {
         id: viewer
         ApplicationWindow {
@@ -146,15 +157,10 @@ ApplicationWindow {
                     }
                     Action { text: qsTr("Leave"); onClicked: remote.close() }
                 }
-                Image {
+                DesktopImage {
                     id: picture
-                    Layout.fillHeight: true
-                    Layout.fillWidth: true
-                    Layout.minimumHeight: 0
-                    Layout.minimumWidth: 0
+                    objectName: "joinedDesktop"
                     source: remote.lane ? remote.lane.screen : ""
-                    cache: false
-                    fillMode: Image.PreserveAspectFit
                     focus: true
                     Keys.onShortcutOverride: event => event.accepted = true
                     Keys.onPressed: event => {
@@ -240,7 +246,7 @@ ApplicationWindow {
                 }
             }
             Label {
-                text: sheet.computer ? sheet.lane.app + "   ·   " + sheet.lane.state : sheet.lane.state
+                text: sheet.computer && !sheet.lane.choosing ? sheet.lane.app + "   ·   " + sheet.lane.state : sheet.lane.state
                 color: sheet.lane.busy || sheet.lane.waiting ? sheet.tint : win.subtle
                 font.pixelSize: 13
             }
@@ -253,10 +259,7 @@ ApplicationWindow {
                 font.pixelSize: 15
                 font.weight: Font.Medium
                 color: theme.foreground
-                placeholderText: sheet.lane.app === "Browser" ? qsTr("Include a public HTTPS URL and a question.")
-                                 : sheet.lane.app === "Calc" ? qsTr("Describe a table and its data.")
-                                 : sheet.lane.app === "Files" ? qsTr("Add copies to Folder, then describe how to organize them.")
-                                 : qsTr("What should this worker draft?")
+                placeholderText: qsTr("What should this worker do?")
                 textFormat: TextEdit.PlainText
                 wrapMode: TextEdit.Wrap
                 selectByMouse: true
@@ -276,13 +279,12 @@ ApplicationWindow {
             }
             RowLayout {
                 Action {
-                    visible: sheet.computer && sheet.lane.app !== "Browser"
                     text: qsTr("Folder")
                     implicitHeight: 28
                     onClicked: sheet.lane.showFolder()
                 }
                 Action {
-                    visible: sheet.computer && sheet.lane.running
+                    visible: sheet.computer && !sheet.lane.choosing && sheet.lane.running
                     enabled: sheet.lane.screen.length > 0 && !sheet.lane.joined
                     objectName: sheet.title + "Join"
                     text: qsTr("Join")
@@ -292,12 +294,12 @@ ApplicationWindow {
                     onClicked: sheet.join()
                 }
                 Action {
-                    visible: sheet.computer && (sheet.lane.running || sheet.lane.busy)
+                    visible: sheet.lane.choosing || (sheet.computer && (sheet.lane.running || sheet.lane.busy))
                     text: qsTr("Stop")
                     implicitHeight: 28
                     onClicked: sheet.lane.stop()
                 }
-                Label { visible: !sheet.computer; text: qsTr("SHARED DRAFT"); font.pixelSize: 11; font.letterSpacing: 1.4; color: win.subtle; font.bold: true }
+                Label { visible: !sheet.computer && !sheet.lane.choosing; text: qsTr("SHARED DRAFT"); font.pixelSize: 11; font.letterSpacing: 1.4; color: win.subtle; font.bold: true }
                 Item { Layout.fillWidth: true }
                 Action {
                     text: qsTr("Copy")
@@ -307,17 +309,12 @@ ApplicationWindow {
                     onClicked: sheet.lane.copy()
                 }
             }
-            Image {
+            DesktopImage {
+                objectName: sheet.title + "Desktop"
                 visible: sheet.computer && sheet.lane.screen.length > 0
-                Layout.fillHeight: true
-                Layout.fillWidth: true
-                Layout.minimumHeight: 0
-                Layout.minimumWidth: 0
                 Layout.preferredHeight: 270
                 Layout.preferredWidth: 300
                 source: sheet.lane.screen
-                cache: false
-                fillMode: Image.PreserveAspectFit
                 MouseArea {
                     anchors.fill: parent
                     cursorShape: Qt.PointingHandCursor
@@ -645,7 +642,6 @@ ApplicationWindow {
             const ok = existing ? backend.rename(existing, nameInput.text) : backend.create(nameInput.text,taskInput.text)
             if (!ok) { error = backend.feedback; return }
             const lane = existing || backend.selected
-            if (application.enabled && application.currentIndex > 0) lane.app = application.currentText
             close()
             win.choose(lane, true)
         }
@@ -661,27 +657,11 @@ ApplicationWindow {
                 maximumLength: 48
                 onAccepted: form.apply()
             }
-            ComboBox {
-                id: application
-                Layout.fillWidth: true
-                model: [qsTr("Choose from task"), "Browser", "Calc", "Files", "Draft"]
-                enabled: !form.existing || !(form.existing.busy || form.existing.running || form.existing.waiting)
-            }
-            Label {
-                Layout.fillWidth: true
-                color: win.subtle
-                wrapMode: Text.Wrap
-                text: application.currentIndex === 1 ? qsTr("Chromium can connect to the public HTTPS sites in your task.")
-                    : application.currentIndex === 2 ? qsTr("Each run creates a new spreadsheet in this workspace.")
-                    : application.currentIndex === 3 ? qsTr("Place copies in the workspace folder before running.")
-                    : application.currentIndex === 0 ? qsTr("Use a URL, spreadsheet or folder task. Other tasks open a draft.") : ""
-                visible: text.length > 0
-            }
             TextField {
                 id: taskInput
                 Layout.fillWidth: true
                 visible: !form.existing
-                placeholderText: qsTr("Task (optional)")
+                placeholderText: qsTr("What should this worker do? (optional)")
                 onAccepted: form.apply()
             }
             Action {

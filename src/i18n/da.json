@@ -4,7 +4,7 @@
   "Reply": "Svar",
   "Run": "Kør",
   "Manage workspace": "Administrer arbejdsområde",
-  "What should this worker draft?": "Hvad skal der skrives?",
+  "What should this worker do?": "Hvad skal denne medarbejder gøre?",
   "SHARED DRAFT": "FÆLLES UDKAST",
   "Copy": "Kopiér",
   "Write here while the worker adds paragraphs.": "Du kan skrive her, mens nye afsnit bliver tilføjet.",
@@ -23,7 +23,7 @@
   "Alt+Space to dictate   ·   Ctrl+L to reply   ·   Ctrl+I for inbox   ·   Ctrl+N for a new workspace": "Alt+Space for diktering   ·   Ctrl+L for svar   ·   Ctrl+I for indbakke   ·   Ctrl+N for nyt arbejdsområde",
   "New workspace": "Nyt arbejdsområde",
   "Workspace name": "Navn på arbejdsområde",
-  "Task (optional)": "Opgave (valgfri)",
+  "What should this worker do? (optional)": "Opgave (valgfri)",
   "Remove": "Fjern",
   "Cancel": "Annuller",
   "Save": "Gem",
@@ -55,5 +55,6 @@
   "Unknown workspace. Check its name.": "Ukendt arbejdsområde. Tjek navnet.",
   "Enter a task first.": "Indtast en opgave først.",
   "Answer the pending question first.": "Svar på spørgsmålet først.",
-  "%1 is busy or asleep. Your message is still here.": "%1 er optaget eller i dvale. Din besked er her stadig."
+  "%1 is busy or asleep. Your message is still here.": "%1 er optaget eller i dvale. Din besked er her stadig.",
+  "Choosing app": "Vælger app"
 }

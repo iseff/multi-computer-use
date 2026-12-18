@@ -4,7 +4,7 @@
   "Reply": "رد",
   "Run": "تشغيل",
   "Manage workspace": "إدارة مساحة العمل",
-  "What should this worker draft?": "ما المسودة المطلوبة؟",
+  "What should this worker do?": "ما المطلوب من هذا العامل؟",
   "SHARED DRAFT": "مسودة مشتركة",
   "Copy": "نسخ",
   "Write here while the worker adds paragraphs.": "يمكنك الكتابة هنا أثناء إضافة الفقرات.",
@@ -23,7 +23,7 @@
   "Alt+Space to dictate   ·   Ctrl+L to reply   ·   Ctrl+I for inbox   ·   Ctrl+N for a new workspace": "Alt+Space للإملاء   ·   Ctrl+L للرد   ·   Ctrl+I للوارد   ·   Ctrl+N لمساحة عمل جديدة",
   "New workspace": "مساحة عمل جديدة",
   "Workspace name": "اسم مساحة العمل",
-  "Task (optional)": "المهمة (اختياري)",
+  "What should this worker do? (optional)": "المهمة (اختياري)",
   "Remove": "إزالة",
   "Cancel": "إلغاء",
   "Save": "حفظ",
@@ -55,5 +55,6 @@
   "Unknown workspace. Check its name.": "مساحة عمل غير معروفة. تحقق من الاسم.",
   "Enter a task first.": "أدخل مهمة أولاً.",
   "Answer the pending question first.": "أجب عن السؤال المعلق أولاً.",
-  "%1 is busy or asleep. Your message is still here.": "%1 مشغولة أو في وضع السكون. رسالتك ما زالت هنا."
+  "%1 is busy or asleep. Your message is still here.": "%1 مشغولة أو في وضع السكون. رسالتك ما زالت هنا.",
+  "Choosing app": "جارٍ اختيار التطبيق"
 }

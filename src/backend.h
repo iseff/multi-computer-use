@@ -5,10 +5,12 @@
 #include <QNetworkReply>
 #include <QProcess>
 #include <QTimer>
+#include <functional>
 
 class Lane : public QObject {
     Q_OBJECT
-    Q_PROPERTY(QString app MEMBER app NOTIFY changed)
+    Q_PROPERTY(QString app READ application NOTIFY changed)
+    Q_PROPERTY(bool choosing READ choosing NOTIFY changed)
     Q_PROPERTY(QString screen MEMBER screen NOTIFY screenChanged)
     Q_PROPERTY(QString report MEMBER report NOTIFY changed)
     Q_PROPERTY(bool joined MEMBER joined NOTIFY changed)
@@ -27,7 +29,8 @@ class Lane : public QObject {
 public:
     explicit Lane(QString title, QObject *parent = nullptr);
     ~Lane() override;
-    QString app = "Draft";
+    QString application() const { return app; }
+    bool choosing() const { return pending && !desktop; }
     QString screen, report, folderId;
     bool joined = false;
     QString name, question, preview, problem, task, draft;
@@ -56,12 +59,16 @@ signals:
 private:
     friend class Backend;
     void activate(QNetworkAccessManager &network, const QString &program);
+    void openDesktop(QNetworkAccessManager &network, const QString &program);
+    void askModel(QNetworkAccessManager &network, const QString &system, const QJsonObject &context,
+                  const QJsonObject &schema, std::function<void(const QJsonObject &)> accept);
     void computerEvent(const QJsonObject &event);
     void generate(QNetworkAccessManager &network);
     void pump();
     void fail(const QString &message);
     void release();
     void sleep();
+    QString app = "Draft";
     QStringList lines;
     QString followup, instruction;
     QProcess *desktop = nullptr;
@@ -83,7 +90,8 @@ class Backend : public QObject {
     Q_PROPERTY(int queued READ queued NOTIFY changed)
     Q_PROPERTY(int capacity MEMBER capacity NOTIFY changed)
 public:
-    explicit Backend(QObject *parent = nullptr, const QString &program = {});
+    explicit Backend(QObject *parent = nullptr, const QString &program = {},
+                     QNetworkAccessManager *model = nullptr);
     ~Backend() override;
     QList<Lane *> lanes() const { return workspaces; }
     QList<Lane *> inbox() const { return questions; }
@@ -119,6 +127,6 @@ private:
     Lane *current = nullptr;
     int capacity = 0;
     bool writable = true;
-    QNetworkAccessManager network;
+    QNetworkAccessManager *network;
     QTimer debounce, scheduler;
 };

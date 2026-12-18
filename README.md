@@ -8,13 +8,13 @@ Deskchoir runs multiple AI workers in private Linux desktops on Omarchy. You can
 
 Open **Deskchoir** from the launcher and click **Try 3 desktops** or press **Ctrl+Shift+D**. This creates three new workspaces. Chromium visits a public Detroit–Boston schedule on FlightsFrom, LibreOffice Calc builds a sample trip budget, and Folio moves a sample ticket into a Travel folder. The demo uses new files. It makes no reservations.
 
-Click a screenshot or **Join** to open that desktop in a separate window. You can join several at once. Click and type in the viewer. Scroll sends arrow keys. The viewer refreshes a few times a second and supports left clicks and common key combinations. It has no drag, right-click, audio or host clipboard bridge.
+Click a screenshot or **Join** to open that desktop in a separate window. You can join several at once. Click and type in the viewer. Scroll sends arrow keys. The viewer keeps the previous frame visible while the next one loads. It refreshes a few times a second and supports left clicks and common key combinations. It has no drag, right-click, audio or host clipboard bridge.
 
 **Hold agent** pauses decisions after the current action and keeps human input active. **Leave** closes the viewer. **Stop** ends that desktop, including unsaved changes. Save manual edits first. Each desktop has a separate keyboard and pointer. Within one desktop, human and agent actions take turns on the same input stream. A human edit invalidates a pending decision. Browser and Files read the desktop again. Calc hands the sheet back for review to avoid writing over your changes. Other desktops keep running.
 
 ## Your own tasks
 
-Press **Ctrl+N** and pick a worker. The default infers a worker from the initial task. An HTTPS URL selects Browser, spreadsheet keywords select Calc and file or folder keywords select Files. Other tasks use Draft. Use **•••** to change an idle workspace’s app or name. The agent has a limited set of actions per app.
+Press **Ctrl+N**, name the workspace and describe the result you want. Press **Run**. The local model reads your current task and any reply, then chooses one of the four workers below before opening a desktop. You can change tasks in the same workspace. Each new run makes a fresh choice. Use **•••** to rename the workspace.
 
 | Worker | What it can do |
 | --- | --- |
@@ -65,7 +65,7 @@ Chromium has a fresh profile and a local HTTPS tunnel restricted to public addre
 
 ## Build and verify
 
-Tested on ARM64 Omarchy 4.6.1 with Hyprland 0.57.2. Requires the matching Hyprland headers and compiler, CMake, Ninja, pkg-config, Qt 6 Quick, Quick Controls, SVG, Wayland and Test, Git, pacman with Omarchy's cua-driver-bin package, curl, bsdtar, Bubblewrap, D-Bus, Sway with wlroots, Foot, Chromium, LibreOffice with GTK 3, Folio, socat, grim, wtype, wl-clipboard, Tesseract with English data, Python 3, and a local Ollama server with qwen3:8b. The default render device is `/dev/dri/renderD128`. Override with `DESKCHOIR_RENDER_NODE` if needed.
+Tested on ARM64 Omarchy 4.6.1 with Hyprland 0.57.2. Requires the matching Hyprland headers and compiler, CMake, Ninja, pkg-config, Qt 6.8 or newer with Quick, Quick Controls, SVG, Wayland and Test, Git, pacman with Omarchy's cua-driver-bin package, curl, bsdtar, Bubblewrap, D-Bus, Sway with wlroots, Foot, Chromium, LibreOffice with GTK 3, Folio, socat, grim, wtype, wl-clipboard, Tesseract with English data, Python 3, and a local Ollama server with qwen3:8b. The default render device is `/dev/dri/renderD128`. Override with `DESKCHOIR_RENDER_NODE` if needed.
 
 ```sh
 bin/prepare

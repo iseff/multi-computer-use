@@ -25,6 +25,22 @@ bool write(const QString &path, const QByteArray &contents) {
     return file.open(QIODevice::WriteOnly) && file.write(contents) == contents.size();
 }
 
+// Exercise the actual Ollama request/response handling without a local server.
+class FakeModel : public QNetworkAccessManager {
+public:
+    QList<QJsonObject> results, requests;
+
+    QNetworkReply *createRequest(Operation, const QNetworkRequest &, QIODevice *body) override {
+        requests << QJsonDocument::fromJson(body->readAll()).object();
+        const auto result = results.isEmpty() ? QJsonObject{} : results.takeFirst();
+        const QString content = QString::fromUtf8(QJsonDocument(result).toJson(QJsonDocument::Compact));
+        const QJsonObject response{{"message", QJsonObject{{"content", content}}}};
+        const auto url = QUrl::fromEncoded("data:application/json;base64," +
+                                           QJsonDocument(response).toJson().toBase64());
+        return QNetworkAccessManager::createRequest(GetOperation, QNetworkRequest(url));
+    }
+};
+
 QString fakeDesktop(const QString &dir) {
     QString path = dir + "/sandbox";
     write(path,R"(#!/usr/bin/python
@@ -221,9 +237,7 @@ private slots:
         auto *flights = backend.lanes()[2];
         auto *calc = backend.lanes()[3];
         auto *files = backend.lanes()[4];
-        QCOMPARE(flights->app, "Browser");
-        QCOMPARE(calc->app, "Calc");
-        QCOMPARE(files->app, "Files");
+        QVERIFY(flights->choosing() && calc->choosing() && files->choosing());
         QVERIFY(files->folder() != calc->folder());
         QVERIFY(QFile::exists(files->folder() + "/ticket.txt"));
         QVERIFY(backend.rename(files, "Refile"));
@@ -231,11 +245,68 @@ private slots:
         Backend restored;
         QCOMPARE(restored.queued(), 0);
         QCOMPARE(restored.lanes()[4]->folder(), files->folder());
-        QVERIFY(!restored.lanes()[4]->problem.isEmpty());
+        QVERIFY(restored.lanes()[4]->paused);
+        QVERIFY(restored.lanes()[4]->choosing());
         calc->stop();
         QCOMPARE(backend.queued(), 2);
         QVERIFY(backend.submit("Budget", "New workspace Paper, make a spreadsheet"));
-        QCOMPARE(backend.selected()->app, "Calc");
+        QVERIFY(backend.selected()->choosing());
+    }
+
+    void chooseBeforeOpening() {
+        QTemporaryDir dir;
+        qputenv("XDG_DATA_HOME", dir.path().toUtf8());
+        FakeModel model;
+        Backend backend(nullptr, fakeDesktop(dir.path()), &model);
+        const QString agent = dir.path() + "/agent.py";
+        QVERIFY(write(agent, R"(#!/usr/bin/python -u
+import json, sys
+job = json.loads(input())
+if job["app"] == "Browser":
+    print(json.dumps(dict(question="Which URL?")))
+else:
+    print(json.dumps(dict(done=job["app"])))
+sys.stdin.read()
+)"));
+        QVERIFY(QFile::setPermissions(agent, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+        QVERIFY(backend.create("Trip", "Write a letter"));
+        auto *lane = backend.selected();
+        lane->task = "Organize train and hotel costs in columns";
+        model.results << QJsonObject{{"app", "Calc"}} << QJsonObject{{"app", "Files"}}
+                      << QJsonObject{{"app", "Browser"}} << QJsonObject{{"app", "Draft"}}
+                      << QJsonObject{{"lines", QJsonArray{"Example text"}}}
+                      << QJsonObject{{"app", "Unrecognized"}};
+        QVERIFY(backend.submit("Trip", "run"));
+        QTRY_COMPARE(lane->report, "Calc");
+        const auto request = model.requests.first();
+        const auto prompt = request["messages"].toArray().last().toObject()["content"].toString();
+        QVERIFY(prompt.contains(lane->task));
+        const auto options = request["format"].toObject()["properties"].toObject()["app"]
+                                 .toObject()["enum"].toArray();
+        QCOMPARE(options, QJsonArray({"Browser", "Calc", "Files", "Draft"}));
+        QVERIFY(backend.submit("Trip", "Move ticket.txt into Travel"));
+        // During a new choice the previous app is only a display value.
+        auto saved = lane->snapshot();
+        Lane queued("Queued");
+        queued.restore(saved);
+        QVERIFY(queued.paused && queued.choosing());
+        saved["choosing"] = false;
+        Lane interrupted("Interrupted");
+        interrupted.restore(saved);
+        QVERIFY(!interrupted.busy() && !interrupted.problem.isEmpty());
+        QTRY_COMPARE(lane->report, "Files");
+        lane->task = "Research flights online";
+        QVERIFY(backend.submit("Trip", "run"));
+        QTRY_COMPARE(lane->question, "Which URL?");
+        QVERIFY(backend.submit("Trip", "Write a note instead"));
+        QTRY_COMPARE(lane->draft, "Example text");
+        QCOMPARE(lane->application(), "Draft");
+        const auto answer = model.requests.at(3)["messages"].toArray().last().toObject()["content"].toString();
+        QVERIFY(answer.contains("Which URL?") && answer.contains("Write a note instead"));
+        QVERIFY(backend.submit("Trip", "run"));
+        QTRY_VERIFY(!lane->problem.isEmpty());
+        QVERIFY(!lane->running && !lane->busy());
+        QCOMPARE(model.requests.size(), 6);
     }
 
     void queueSleepsAndResumes() {
@@ -532,7 +603,8 @@ private slots:
         QCoreApplication::installTranslator(&translator);
         Theme theme(dir.path());
         qputenv("XDG_DATA_HOME", dir.path().toLocal8Bit());
-        Backend backend(nullptr,fakeDesktop(dir.path()));
+        FakeModel model;
+        Backend backend(nullptr, fakeDesktop(dir.path()), &model);
 
         QQmlApplicationEngine engine;
         QStringList warnings;
@@ -593,10 +665,18 @@ for msg in sys.stdin:
 )"));
         QVERIFY(QFile::setPermissions(agent, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
         auto *joined = backend.lanes().first();
-        joined->app = "Calc";
+        model.results << QJsonObject{{"app", "Calc"}};
         QVERIFY(backend.submit(joined->name, "run"));
-        joined->screen = "qrc:/deskchoir.svg";
-        emit joined->screenChanged();
+        auto showFrame = [joined](Qt::GlobalColor color) {
+            QImage image(640, 400, QImage::Format_RGB32);
+            image.fill(color);
+            QBuffer buffer;
+            QVERIFY(buffer.open(QIODevice::WriteOnly));
+            QVERIFY(image.save(&buffer, "JPEG"));
+            joined->screen = "data:image/jpeg;base64," + QString::fromLatin1(buffer.data().toBase64());
+            emit joined->screenChanged();
+        };
+        showFrame(Qt::white);
         QTRY_COMPARE(joined->report, "Ready to join");
         QVERIFY(joined->running);
         backend.select(joined);
@@ -610,6 +690,22 @@ for msg in sys.stdin:
         QTRY_VERIFY(joined->joined);
         auto *remote = qobject_cast<QQuickWindow *>(QGuiApplication::focusWindow());
         QVERIFY(remote && remote != window);
+        auto *tile = item(window->contentItem(), "InvitationDesktop");
+        auto *picture = item(remote->contentItem(), "joinedDesktop");
+        QVERIFY(tile && picture);
+        auto center = [](QQuickItem *view) {
+            const auto image = view->window()->grabWindow();
+            const auto pos = view->mapToScene(view->boundingRect().center()) * image.devicePixelRatio();
+            return image.pixelColor(pos.toPoint());
+        };
+        QTRY_COMPARE(center(tile), QColor(Qt::white));
+        QTRY_COMPARE(center(picture), QColor(Qt::white));
+        // Force a render while the asynchronous data URL is still loading.
+        showFrame(Qt::black);
+        QCOMPARE(center(tile), QColor(Qt::white));
+        QCOMPARE(center(picture), QColor(Qt::white));
+        QTRY_COMPARE(center(tile), QColor(Qt::black));
+        QTRY_COMPARE(center(picture), QColor(Qt::black));
         QTest::keyClick(remote, Qt::Key_X);
         QTRY_COMPARE(joined->report, "x");
         remote->close();
