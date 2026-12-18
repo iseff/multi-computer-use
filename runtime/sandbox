@@ -5,11 +5,14 @@ set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 render=${DESKCHOIR_RENDER_NODE:-/dev/dri/renderD128}
 [[ $render =~ ^/dev/dri/renderD[0-9]+$ && -c $render ]] || { echo 'No render node' >&2; exit 1; }
+extra=()
+if [[ -n ${1:-} ]]; then extra=(--bind "$1" /out/work); fi
+if [[ -S ${2:-} ]]; then extra+=(--ro-bind "$2" /out/relay); fi
 exec bwrap --die-with-parent --unshare-all --ro-bind /usr /usr --ro-bind /etc /etc \
-    --ro-bind /sys /sys --symlink usr/lib /lib --symlink usr/bin /bin --dev /dev \
+    --ro-bind /sys /sys --symlink usr/lib /lib --symlink usr/bin /bin --dev /dev --tmpfs /dev/shm \
     --dev-bind "$render" "$render" --proc /proc --tmpfs /tmp --tmpfs /run \
     --ro-bind "$root/runtime" /app --ro-bind "$root/.runtime" /deps \
-    --dir /out --dir /out/home --chdir /out --perms 0700 --dir /run/private \
+    --dir /out "${extra[@]}" --dir /out/home --chdir /out --perms 0700 --dir /run/private \
     --clearenv --setenv PATH /usr/bin --setenv HOME /out/home --setenv LANG C.UTF-8 \
     --setenv USER "$(id -un)" --setenv XDG_RUNTIME_DIR /run/private \
     --setenv LIBSEAT_BACKEND noop --setenv AQ_DRM_DEVICES /dev/dri/none \

@@ -212,6 +212,32 @@ private slots:
         QCOMPARE(restored.inbox().first()->question,QString("Which?"));
     }
 
+    void computerWorkspaces() {
+        QTemporaryDir dir;
+        qputenv("XDG_DATA_HOME",dir.path().toUtf8());
+        Backend backend;
+        backend.examples();
+        QCOMPARE(backend.queued(), 3);
+        auto *flights = backend.lanes()[2];
+        auto *calc = backend.lanes()[3];
+        auto *files = backend.lanes()[4];
+        QCOMPARE(flights->app, "Browser");
+        QCOMPARE(calc->app, "Calc");
+        QCOMPARE(files->app, "Files");
+        QVERIFY(files->folder() != calc->folder());
+        QVERIFY(QFile::exists(files->folder() + "/ticket.txt"));
+        QVERIFY(backend.rename(files, "Refile"));
+        backend.save();
+        Backend restored;
+        QCOMPARE(restored.queued(), 0);
+        QCOMPARE(restored.lanes()[4]->folder(), files->folder());
+        QVERIFY(!restored.lanes()[4]->problem.isEmpty());
+        calc->stop();
+        QCOMPARE(backend.queued(), 2);
+        QVERIFY(backend.submit("Budget", "New workspace Paper, make a spreadsheet"));
+        QCOMPARE(backend.selected()->app, "Calc");
+    }
+
     void queueSleepsAndResumes() {
         QTemporaryDir dir;
         qputenv("XDG_DATA_HOME",dir.path().toUtf8());
@@ -554,6 +580,42 @@ private slots:
         Backend restored;
         QCOMPARE(restored.lanes().first()->draft, backend.lanes().first()->draft);
 
+        QTest::qWait(500); // Wait for the material dialog exit transition.
+        // A GUI worker keeps a finished desktop available. Send an actual Qt
+        // key through a joined window and verify the worker receives only that key.
+        const QString agent = dir.path() + "/agent.py";
+        QVERIFY(write(agent, R"(#!/usr/bin/python -u
+import json, sys
+job = json.loads(input())
+print(json.dumps(dict(done="Ready to join")))
+for msg in sys.stdin:
+    print(json.dumps(dict(done=json.loads(msg)["human"]["text"])))
+)"));
+        QVERIFY(QFile::setPermissions(agent, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+        auto *joined = backend.lanes().first();
+        joined->app = "Calc";
+        QVERIFY(backend.submit(joined->name, "run"));
+        joined->screen = "qrc:/deskchoir.svg";
+        emit joined->screenChanged();
+        QTRY_COMPARE(joined->report, "Ready to join");
+        QVERIFY(joined->running);
+        backend.select(joined);
+        QTest::keyClick(window, Qt::Key_1, Qt::ControlModifier);
+        QTRY_VERIFY(item(window->contentItem(), "InvitationJoin"));
+        auto *button = item(window->contentItem(), "InvitationJoin");
+        QTRY_VERIFY(button->isVisible());
+        QTest::qWait(200);
+        QVERIFY(button->isEnabled());
+        QTest::mouseClick(window, Qt::LeftButton, {}, button->mapToScene(button->boundingRect().center()).toPoint());
+        QTRY_VERIFY(joined->joined);
+        auto *remote = qobject_cast<QQuickWindow *>(QGuiApplication::focusWindow());
+        QVERIFY(remote && remote != window);
+        QTest::keyClick(remote, Qt::Key_X);
+        QTRY_COMPARE(joined->report, "x");
+        remote->close();
+        QTRY_VERIFY(!joined->joined);
+        joined->stop();
+        QVERIFY(!joined->running);
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
         QCoreApplication::removeTranslator(&translator);
     }

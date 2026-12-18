@@ -8,6 +8,10 @@
 
 class Lane : public QObject {
     Q_OBJECT
+    Q_PROPERTY(QString app MEMBER app NOTIFY changed)
+    Q_PROPERTY(QString screen MEMBER screen NOTIFY screenChanged)
+    Q_PROPERTY(QString report MEMBER report NOTIFY changed)
+    Q_PROPERTY(bool joined MEMBER joined NOTIFY changed)
     Q_PROPERTY(QString name MEMBER name NOTIFY changed)
     Q_PROPERTY(QString state READ state NOTIFY changed)
     Q_PROPERTY(QString question MEMBER question NOTIFY changed)
@@ -23,12 +27,19 @@ class Lane : public QObject {
 public:
     explicit Lane(QString title, QObject *parent = nullptr);
     ~Lane() override;
+    QString app = "Draft";
+    QString screen, report, folderId;
+    bool joined = false;
     QString name, question, preview, problem, task, draft;
     bool paused = false;
     bool running = false;
     bool busy() const { return pending || !lines.isEmpty(); }
     bool waiting() const { return !busy() && !question.isEmpty(); }
     QString state() const;
+    Q_INVOKABLE void input(const QJsonObject &event);
+    Q_INVOKABLE void stop();
+    Q_INVOKABLE void showFolder();
+    QString folder() const;
     Q_INVOKABLE void copy() const;
     void acceptPlan(const QJsonObject &result);
     void receive(const QJsonObject &event);
@@ -37,6 +48,7 @@ public:
 
 signals:
     void changed();
+    void screenChanged();
     void previewChanged();
     void edited();
     void append(QString text);
@@ -44,6 +56,7 @@ signals:
 private:
     friend class Backend;
     void activate(QNetworkAccessManager &network, const QString &program);
+    void computerEvent(const QJsonObject &event);
     void generate(QNetworkAccessManager &network);
     void pump();
     void fail(const QString &message);
@@ -78,6 +91,7 @@ public:
     int active() const;
     int queued() const { return queue.size(); }
     Q_INVOKABLE bool create(QString name, QString task = {});
+    Q_INVOKABLE void examples();
     Q_INVOKABLE bool rename(Lane *lane, QString name);
     Q_INVOKABLE void remove(Lane *lane);
     Q_INVOKABLE void select(Lane *lane);

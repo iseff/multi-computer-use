@@ -1,14 +1,31 @@
 # Deskchoir
 
-![Five workspaces in Deskchoir](assets/deskchoir.png)
+Deskchoir runs multiple AI workers in private Linux desktops on Omarchy. You can use your desktop, join a worker’s window, or answer a question in the shared inbox while others keep working.
 
-Deskchoir is a local multiplayer writing prototype for Omarchy. Create as many named workspaces as you need, work in any draft while the AI writes, and answer questions from a shared inbox. Each active workspace has a private desktop, a Cua Driver process and its own input. Workers can add short paragraphs to their documents. They cannot operate arbitrary applications on your host.
+![Three live workspaces in Deskchoir](assets/desktops.png)
 
-## Getting started
+## Try it
 
-Open **Deskchoir** in the launcher or run `deskchoir`. Press **Ctrl+N** to create a workspace. Give it a name and a task, then choose **Run**. **Run all** (Ctrl+Enter) starts idle workspaces with tasks, skipping sleeping workers and unanswered questions. Click **•••** to rename a workspace or remove an idle one with confirmation.
+Open **Deskchoir** from the launcher and click **Try 3 desktops** or press **Ctrl+Shift+D**. This creates three new workspaces. Chromium visits a public Detroit–Boston schedule on FlightsFrom, LibreOffice Calc builds a sample trip budget, and Folio moves a sample ticket into a Travel folder. The demo uses new files. It makes no reservations.
 
-Select a workspace in the sidebar to bring it into view. The draft is always editable. Verified paragraphs arrive at the end without taking over the editor selection. The worker sees your changes the next time it generates text.
+Click a screenshot or **Join** to open that desktop in a separate window. You can join several at once. Click and type in the viewer. Scroll sends arrow keys. The viewer refreshes a few times a second and supports left clicks and common key combinations. It has no drag, right-click, audio or host clipboard bridge.
+
+**Hold agent** pauses decisions after the current action and keeps human input active. **Leave** closes the viewer. **Stop** ends that desktop, including unsaved changes. Save manual edits first. Each desktop has a separate keyboard and pointer. Within one desktop, human and agent actions take turns on the same input stream. A human edit invalidates a pending decision. Browser and Files read the desktop again. Calc hands the sheet back for review to avoid writing over your changes. Other desktops keep running.
+
+## Your own tasks
+
+Press **Ctrl+N** and pick a worker. The default infers a worker from the initial task. An HTTPS URL selects Browser, spreadsheet keywords select Calc and file or folder keywords select Files. Other tasks use Draft. Use **•••** to change an idle workspace’s app or name. The agent has a limited set of actions per app.
+
+| Worker | What it can do |
+| --- | --- |
+| Browser | Read up to six public HTTPS URLs in Chromium, find text, scroll and answer with an excerpt and source. Include the full URL in your task. JavaScript is disabled in the research profile. Some pages need scripts or additional domains. Verify the model’s interpretation of the excerpt. |
+| Calc | Type a small plain table into a new spreadsheet and save and read back each row. Use up to six columns and 14 data rows, short English labels and positive numbers. Formulas and styling are unsupported. |
+| Files | Use Folio to create folders and move individual files from the workspace root into them. Click **Folder** and add copies before starting. Use simple, distinct names. The worker checks the clipboard selection and resulting path. |
+| Draft | Add short paragraphs to a shared editor. The editor stays editable during generation. |
+
+**Folder** opens the persistent workspace directory, including Calc’s flat OpenDocument spreadsheets. Each run creates a new sheet. Removing a workspace leaves its files on disk. Keep originals outside these folders. Chromium has a separate disposable download directory.
+
+**Run** starts one task. **Run all** (Ctrl+Enter) starts eligible tasks. Leave a joined desktop before running another task there. A completed desktop stays available until you stop it, run a new task or another queued workspace needs the slot. Joined desktops are pinned.
 
 ## Inbox and voice commands
 
@@ -34,27 +51,29 @@ Otherwise, text goes to the selected recipient. A workspace name at the start of
 
 Workspaces have no fixed count limit. By default Deskchoir admits one active job per two logical CPUs, with at least one CPU slot. Set `DESKCHOIR_JOBS=3 deskchoir` to choose a different concurrency budget. At admission the scheduler also checks available memory, reserving 1.5 GiB for the host and estimating 768 MiB per additional job. These are scheduling heuristics, not hard memory limits. Queued jobs run in arrival order. Ollama may serialize inference.
 
-Sleeping workers release their desktop after the current paragraph. A pending generation is cancelled and regenerated on resume. A completed plan continues at the first uncommitted paragraph. Closing the app saves the task, draft, pending question and unfinished batch for each workspace. Unfinished batches reopen asleep. Unsent text still in the command field is transient.
+Sleep holds an active GUI worker in place. For drafts, sleeping workers release their desktop after the current paragraph. A pending generation is cancelled and regenerated on resume. A completed plan continues at the first uncommitted paragraph. Closing the app saves the task, draft, pending question and unfinished batch for each workspace. Unfinished draft batches reopen asleep. Interrupted GUI tasks require a new run to avoid replaying writes. Unsent text still in the command field is transient.
 
-Use one instance at a time. State lives in `$XDG_DATA_HOME/deskchoir/drafts.json` (normally `~/.local/share/deskchoir/drafts.json`). On first launch with old Alpha and Beta data, Deskchoir copies the old file to `drafts.json.v1` before saving in the new format.
+Use one instance at a time. Files live under `$XDG_DATA_HOME/deskchoir/workspaces/<id>/`. State lives in `$XDG_DATA_HOME/deskchoir/drafts.json` (normally `~/.local/share/deskchoir/drafts.json`). On first launch with old Alpha and Beta data, Deskchoir copies the old file to `drafts.json.v1` before saving in the new format.
 
 ## Runtime
 
-Each worker sends its task, the last 6,000 characters of its draft, the pending question and your reply to local Ollama at `127.0.0.1:11434` using `qwen3:8b`. Human edits can use Unicode. Generated paragraphs must use printable ASCII.
+The local controller sends the task and relevant observations to Ollama at `127.0.0.1:11434` using `qwen3:8b`. The model reads text extracted from screenshots and application state, including page selections, filenames or saved cells. It chooses among constrained actions. No model output is executed as a shell command. Generated content can still be incorrect. The GUI verifies delivery and the application state, not factual accuracy.
 
-Every active job starts a disposable Hyprland session under headless Sway in Bubblewrap with a private network namespace, runtime directory, home, and GPU render node access. A compatibility adapter requests xdg-shell 6 in the headless parent. Nothing loads into the host compositor. The Cua plugin's two-seat limit applies separately inside each desktop. Deskchoir uses one agent seat per desktop.
+Each job starts Hyprland under headless Sway inside Bubblewrap with a private network namespace, runtime directory, home and GPU render node access. A compatibility adapter requests xdg-shell 6 in the parent. Nothing loads into the host compositor. Cua and wtype operate on the private display. Draft mode uses the Cua background seat with terminal readback. See the [initial investigation](CUA-FINDINGS.md).
 
-Cua types into a dedicated Foot window running a literal text receiver. The preview comes from the terminal. Only an exact readback and a successful driver result append text. A mismatch stops that workspace without replay or foreground fallback. See the [initial investigation](CUA-FINDINGS.md) for the underlying input limitations.
+Chromium has a fresh profile and a local HTTPS tunnel restricted to public addresses for the exact hosts in the task or reply. It can send traffic to those hosts. The tunnel does not inspect HTTPS contents or limit HTTP methods. Use trusted public pages only. Only Files and Calc get a writable mount of their workspace folder. This experimental boundary shares the host kernel and GPU. Avoid untrusted documents and sensitive data.
 
 ## Build and verify
 
-Tested on ARM64 Omarchy 4.6.1 with Hyprland 0.57.2. Requires the matching Hyprland headers and compiler, CMake, Ninja, pkg-config, Qt 6 Quick, Quick Controls, SVG, Wayland and Test, Git, pacman with Omarchy's cua-driver-bin package, curl, bsdtar, Bubblewrap, D-Bus, Sway with wlroots, Foot, Python 3, and a local Ollama server with qwen3:8b. The default render device is `/dev/dri/renderD128`. Override with `DESKCHOIR_RENDER_NODE` if needed.
+Tested on ARM64 Omarchy 4.6.1 with Hyprland 0.57.2. Requires the matching Hyprland headers and compiler, CMake, Ninja, pkg-config, Qt 6 Quick, Quick Controls, SVG, Wayland and Test, Git, pacman with Omarchy's cua-driver-bin package, curl, bsdtar, Bubblewrap, D-Bus, Sway with wlroots, Foot, Chromium, LibreOffice with GTK 3, Folio, socat, grim, wtype, wl-clipboard, Tesseract with English data, Python 3, and a local Ollama server with qwen3:8b. The default render device is `/dev/dri/renderD128`. Override with `DESKCHOIR_RENDER_NODE` if needed.
 
 ```sh
 bin/prepare
 bin/test
+python tests/agent_test.py
 timeout 60 python tests/parallel.py
+timeout 90 python tests/computer.py --online
 cmake --install build --prefix ~/.local
 ```
 
-`bin/prepare` fetches a pinned Cua revision, builds and tests the plugin, and extracts a repository-checksummed driver into the ignored `.runtime` directory. Run it again and reinstall after Hyprland or toolchain changes. It does not modify system packages. The runtime test verifies overlapping text input and application readback across three isolated desktops without a model. The offscreen Qt tests exercise editing, selection, keyboard navigation, routing, persistence, pause and failed delivery.
+`bin/prepare` fetches a pinned Cua revision, builds and tests the plugin, and extracts a repository-checksummed driver into the ignored `.runtime` directory. Run it again and reinstall after Hyprland or toolchain changes. It does not modify system packages. Omit `--online` to skip the public browser request. The computer test exercises desktop snapshots, a file move, saved cells and joined input. The parallel test verifies overlapping text input and application readback across three isolated desktops without a model. The offscreen Qt tests exercise editing, selection, keyboard navigation, routing, persistence, pause and failed delivery.

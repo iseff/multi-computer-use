@@ -56,8 +56,10 @@ ApplicationWindow {
         form.error = ""
         nameInput.text = lane ? lane.name : ""
         taskInput.text = ""
+        application.currentIndex = lane ? application.model.indexOf(lane.app) : 0
         form.open()
     }
+    Shortcut { sequence: "Ctrl+Shift+D"; onActivated: { backend.examples(); win.choose(backend.selected, false) } }
     Shortcut { sequence: "Ctrl+N"; onActivated: win.showEditor(null) }
     Shortcut { sequence: "Ctrl+I"; onActivated: win.inboxOpen = !win.inboxOpen }
     Shortcut { sequence: "Ctrl+0"; onActivated: { win.broadcast = true; command.forceActiveFocus() } }
@@ -105,10 +107,102 @@ ApplicationWindow {
         }
     }
 
+    Component {
+        id: viewer
+        ApplicationWindow {
+            id: remote
+            required property var lane
+            visible: true
+            width: 1150
+            height: 775
+            minimumWidth: 520
+            minimumHeight: 380
+            color: theme.background
+            title: lane ? lane.name + " · Deskchoir" : "Deskchoir"
+            Component.onCompleted: { lane.joined = true; picture.forceActiveFocus() }
+            onClosing: { if (lane) lane.joined = false; destroy() }
+            Connections {
+                target: remote.lane
+                function onChanged() { if (!remote.lane.running) remote.close() }
+            }
+            ColumnLayout {
+                anchors.fill: parent
+                anchors.margins: 10
+                RowLayout {
+                    Label {
+                        Layout.fillWidth: true
+                        color: theme.foreground
+                        elide: Text.ElideRight
+                        textFormat: Text.PlainText
+                        text: remote.lane ? remote.lane.preview || remote.lane.problem || remote.lane.state : ""
+                    }
+                    Action {
+                        visible: remote.lane && remote.lane.busy
+                        text: remote.lane && remote.lane.paused ? qsTr("Resume") : qsTr("Hold agent")
+                        onClicked: {
+                            backend.submit(remote.lane.name, remote.lane.paused ? "resume" : "sleep")
+                            picture.forceActiveFocus()
+                        }
+                    }
+                    Action { text: qsTr("Leave"); onClicked: remote.close() }
+                }
+                Image {
+                    id: picture
+                    Layout.fillHeight: true
+                    Layout.fillWidth: true
+                    Layout.minimumHeight: 0
+                    Layout.minimumWidth: 0
+                    source: remote.lane ? remote.lane.screen : ""
+                    cache: false
+                    fillMode: Image.PreserveAspectFit
+                    focus: true
+                    Keys.onShortcutOverride: event => event.accepted = true
+                    Keys.onPressed: event => {
+                        event.accepted = true
+                        const specials = { [Qt.Key_Return]: "Return", [Qt.Key_Enter]: "Return",
+                            [Qt.Key_Tab]: "Tab", [Qt.Key_Backtab]: "Tab", [Qt.Key_Escape]: "Escape",
+                            [Qt.Key_Backspace]: "BackSpace", [Qt.Key_Delete]: "Delete",
+                            [Qt.Key_PageUp]: "Page_Up", [Qt.Key_PageDown]: "Page_Down",
+                            [Qt.Key_Home]: "Home", [Qt.Key_End]: "End", [Qt.Key_Left]: "Left",
+                            [Qt.Key_Right]: "Right", [Qt.Key_Up]: "Up", [Qt.Key_Down]: "Down" }
+                        let key = specials[event.key]
+                        const mods = event.modifiers
+                        if (!key && event.key >= Qt.Key_F1 && event.key <= Qt.Key_F12)
+                            key = "F" + (1 + event.key - Qt.Key_F1)
+                        if (!key && !(mods & (Qt.ControlModifier | Qt.AltModifier))) {
+                            if (event.text.length) remote.lane.input({"text": event.text})
+                            return
+                        }
+                        if (!key && event.key >= 48 && event.key <= 90) key = String.fromCharCode(event.key).toLowerCase()
+                        if (!key) return
+                        if (mods & Qt.ShiftModifier) key = "shift+" + key
+                        if (mods & Qt.AltModifier) key = "alt+" + key
+                        if (mods & Qt.ControlModifier) key = "ctrl+" + key
+                        remote.lane.input({"key": key})
+                    }
+                    MouseArea {
+                        anchors.centerIn: parent
+                        width: picture.paintedWidth
+                        height: picture.paintedHeight
+                        onClicked: mouse => {
+                            picture.forceActiveFocus()
+                            remote.lane.input({"click": [mouse.x / width, mouse.y / height]})
+                        }
+                        onWheel: wheel => remote.lane.input({"key": wheel.angleDelta.y < 0 ? "Down" : "Up"})
+                    }
+                }
+            }
+        }
+    }
+
     component Sheet: Rectangle {
         id: sheet
         required property var lane
         readonly property string title: lane.name
+        readonly property bool computer: lane.app !== "Draft"
+        function join() {
+            if (!lane.joined && lane.screen.length) viewer.createObject(win, {lane: sheet.lane})
+        }
         required property color tint
         color: win.surface
         radius: Math.max(8, theme.radius)
@@ -146,7 +240,7 @@ ApplicationWindow {
                 }
             }
             Label {
-                text: sheet.lane.state
+                text: sheet.computer ? sheet.lane.app + "   ·   " + sheet.lane.state : sheet.lane.state
                 color: sheet.lane.busy || sheet.lane.waiting ? sheet.tint : win.subtle
                 font.pixelSize: 13
             }
@@ -159,7 +253,10 @@ ApplicationWindow {
                 font.pixelSize: 15
                 font.weight: Font.Medium
                 color: theme.foreground
-                placeholderText: qsTr("What should this worker draft?")
+                placeholderText: sheet.lane.app === "Browser" ? qsTr("Include a public HTTPS URL and a question.")
+                                 : sheet.lane.app === "Calc" ? qsTr("Describe a table and its data.")
+                                 : sheet.lane.app === "Files" ? qsTr("Add copies to Folder, then describe how to organize them.")
+                                 : qsTr("What should this worker draft?")
                 textFormat: TextEdit.PlainText
                 wrapMode: TextEdit.Wrap
                 selectByMouse: true
@@ -178,17 +275,69 @@ ApplicationWindow {
                 }
             }
             RowLayout {
-                Label { text: qsTr("SHARED DRAFT"); font.pixelSize: 11; font.letterSpacing: 1.4; color: win.subtle; font.bold: true }
+                Action {
+                    visible: sheet.computer && sheet.lane.app !== "Browser"
+                    text: qsTr("Folder")
+                    implicitHeight: 28
+                    onClicked: sheet.lane.showFolder()
+                }
+                Action {
+                    visible: sheet.computer && sheet.lane.running
+                    enabled: sheet.lane.screen.length > 0 && !sheet.lane.joined
+                    objectName: sheet.title + "Join"
+                    text: qsTr("Join")
+                    implicitHeight: 28
+                    selected: true
+                    tint: sheet.tint
+                    onClicked: sheet.join()
+                }
+                Action {
+                    visible: sheet.computer && (sheet.lane.running || sheet.lane.busy)
+                    text: qsTr("Stop")
+                    implicitHeight: 28
+                    onClicked: sheet.lane.stop()
+                }
+                Label { visible: !sheet.computer; text: qsTr("SHARED DRAFT"); font.pixelSize: 11; font.letterSpacing: 1.4; color: win.subtle; font.bold: true }
                 Item { Layout.fillWidth: true }
                 Action {
                     text: qsTr("Copy")
                     implicitHeight: 28
-                    enabled: editor.length > 0
+                    visible: !sheet.computer || sheet.lane.report.length > 0
+                    enabled: sheet.computer || editor.length > 0
                     onClicked: sheet.lane.copy()
                 }
             }
+            Image {
+                visible: sheet.computer && sheet.lane.screen.length > 0
+                Layout.fillHeight: true
+                Layout.fillWidth: true
+                Layout.minimumHeight: 0
+                Layout.minimumWidth: 0
+                Layout.preferredHeight: 270
+                Layout.preferredWidth: 300
+                source: sheet.lane.screen
+                cache: false
+                fillMode: Image.PreserveAspectFit
+                MouseArea {
+                    anchors.fill: parent
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: sheet.join()
+                }
+            }
+            Item { visible: sheet.computer && !sheet.lane.screen.length; Layout.fillHeight: true }
+            Label {
+                visible: sheet.computer && text.length > 0
+                Layout.fillWidth: true
+                textFormat: Text.PlainText
+                text: sheet.lane.report
+                color: theme.foreground
+                maximumLineCount: 5
+                elide: Text.ElideRight
+                wrapMode: Text.Wrap
+            }
             ScrollView {
                 id: scroll
+                visible: !sheet.computer
                 Layout.fillHeight: true
                 Layout.fillWidth: true
                 clip: true
@@ -235,7 +384,7 @@ ApplicationWindow {
             }
             ProgressBar {
                 Layout.fillWidth: true
-                visible: sheet.lane.running && !sheet.lane.paused
+                visible: sheet.lane.running && sheet.lane.busy && !sheet.lane.paused
                 indeterminate: visible
                 Material.accent: sheet.tint
             }
@@ -291,6 +440,10 @@ ApplicationWindow {
                     text: qsTr("%1 of %2 active  ·  %3 queued").arg(backend.active).arg(backend.capacity).arg(backend.queued)
                     color: win.subtle
                     font.pixelSize: 13
+                }
+                Action {
+                    text: qsTr("Try 3 desktops")
+                    onClicked: { backend.examples(); win.choose(backend.selected, false) }
                 }
                 Action { text: qsTr("Run all"); onClicked: backend.start() }
                 Action {
@@ -491,8 +644,10 @@ ApplicationWindow {
         function apply() {
             const ok = existing ? backend.rename(existing, nameInput.text) : backend.create(nameInput.text,taskInput.text)
             if (!ok) { error = backend.feedback; return }
+            const lane = existing || backend.selected
+            if (application.enabled && application.currentIndex > 0) lane.app = application.currentText
             close()
-            win.choose(existing || backend.selected, true)
+            win.choose(lane, true)
         }
         contentItem: ColumnLayout {
             LayoutMirroring.enabled: win.rtl
@@ -505,6 +660,22 @@ ApplicationWindow {
                 placeholderText: qsTr("Workspace name")
                 maximumLength: 48
                 onAccepted: form.apply()
+            }
+            ComboBox {
+                id: application
+                Layout.fillWidth: true
+                model: [qsTr("Choose from task"), "Browser", "Calc", "Files", "Draft"]
+                enabled: !form.existing || !(form.existing.busy || form.existing.running || form.existing.waiting)
+            }
+            Label {
+                Layout.fillWidth: true
+                color: win.subtle
+                wrapMode: Text.Wrap
+                text: application.currentIndex === 1 ? qsTr("Chromium can connect to the public HTTPS sites in your task.")
+                    : application.currentIndex === 2 ? qsTr("Each run creates a new spreadsheet in this workspace.")
+                    : application.currentIndex === 3 ? qsTr("Place copies in the workspace folder before running.")
+                    : application.currentIndex === 0 ? qsTr("Use a URL, spreadsheet or folder task. Other tasks open a draft.") : ""
+                visible: text.length > 0
             }
             TextField {
                 id: taskInput
@@ -525,7 +696,7 @@ ApplicationWindow {
             RowLayout {
                 Action {
                     visible: !!form.existing
-                    enabled: form.existing && !form.existing.busy && backend.lanes.length > 1
+                    enabled: form.existing && !form.existing.busy && !form.existing.joined && backend.lanes.length > 1
                     text: qsTr("Remove")
                     onClicked: confirmRemoval.open()
                 }

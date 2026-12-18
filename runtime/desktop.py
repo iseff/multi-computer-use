@@ -84,6 +84,9 @@ def main():
         _, checks = load(session, Path('/deps/cua-hyprland-plugin.so'))
         if not all(checks.values()):
             raise RuntimeError(f'Incompatible plugin. Rebuild with bin/prepare. {checks}')
+        if Path("/out/work").is_dir():
+            import computer
+            return computer.start(session)
         pad = Pad(session, 'writer')
         session.spawn('deskchoir-foreground', 'sleep', 'infinity')
         time.sleep(.5)
