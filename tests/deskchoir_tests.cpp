@@ -28,13 +28,21 @@ bool write(const QString &path, const QByteArray &contents) {
 // Exercise the actual Ollama request/response handling without a local server.
 class FakeModel : public QNetworkAccessManager {
 public:
-    QList<QJsonObject> results, requests;
+    QList<QJsonObject> results, requests, discoveryRequests;
 
     QNetworkReply *createRequest(Operation, const QNetworkRequest &, QIODevice *body) override {
-        requests << QJsonDocument::fromJson(body->readAll()).object();
-        const auto result = results.isEmpty() ? QJsonObject{} : results.takeFirst();
-        const QString content = QString::fromUtf8(QJsonDocument(result).toJson(QJsonDocument::Compact));
-        const QJsonObject response{{"message", QJsonObject{{"content", content}}}};
+        const auto request = QJsonDocument::fromJson(body->readAll()).object();
+        QJsonObject message{{"role", "assistant"}};
+        if (request.contains("tools")) {
+            discoveryRequests << request;
+            const QJsonObject fn{{"name", "list_apps"}, {"arguments", QJsonObject{}}};
+            message.insert("tool_calls", QJsonArray{QJsonObject{{"function", fn}}});
+        } else {
+            requests << request;
+            const auto result = results.isEmpty() ? QJsonObject{} : results.takeFirst();
+            message.insert("content", QString::fromUtf8(QJsonDocument(result).toJson(QJsonDocument::Compact)));
+        }
+        const QJsonObject response{{"message", message}};
         const auto url = QUrl::fromEncoded("data:application/json;base64," +
                                            QJsonDocument(response).toJson().toBase64());
         return QNetworkAccessManager::createRequest(GetOperation, QNetworkRequest(url));
@@ -45,6 +53,10 @@ QString fakeDesktop(const QString &dir) {
     QString path = dir + "/sandbox";
     write(path,R"(#!/usr/bin/python
 import json, sys, time
+if sys.argv[1:] == ["--list-apps"]:
+    print(json.dumps({"web.desktop": "Browser", "spread.desktop": "Calc", "folio.desktop": "Files",
+                      "newly-installed.desktop": "Test GUI", "writer.desktop": "Writer"}))
+    sys.exit()
 print('{"ready":true}',flush=True)
 for row in sys.stdin:
     text=json.loads(row)["text"]
@@ -262,28 +274,34 @@ private slots:
         QVERIFY(write(agent, R"(#!/usr/bin/python -u
 import json, sys
 job = json.loads(input())
-if job["app"] == "Browser":
+if job["desktop_id"] == "web.desktop":
     print(json.dumps(dict(question="Which URL?")))
 else:
-    print(json.dumps(dict(done=job["app"])))
+    print(json.dumps(dict(done=job["desktop_id"])))
 sys.stdin.read()
 )"));
         QVERIFY(QFile::setPermissions(agent, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
         QVERIFY(backend.create("Trip", "Write a letter"));
         auto *lane = backend.selected();
         lane->task = "Organize train and hotel costs in columns";
-        model.results << QJsonObject{{"app", "Calc"}} << QJsonObject{{"app", "Files"}}
-                      << QJsonObject{{"app", "Browser"}} << QJsonObject{{"app", "Draft"}}
+        model.results << QJsonObject{{"app", "spread.desktop"}} << QJsonObject{{"app", "folio.desktop"}}
+                      << QJsonObject{{"app", "web.desktop"}} << QJsonObject{{"app", "Draft"}}
                       << QJsonObject{{"lines", QJsonArray{"Example text"}}}
                       << QJsonObject{{"app", "Unrecognized"}};
         QVERIFY(backend.submit("Trip", "run"));
-        QTRY_COMPARE(lane->report, "Calc");
+        QTRY_COMPARE(lane->report, "spread.desktop");
+        QCOMPARE(lane->application(), "Calc");
         const auto request = model.requests.first();
-        const auto prompt = request["messages"].toArray().last().toObject()["content"].toString();
+        const auto messages = request["messages"].toArray();
+        const auto prompt = messages.at(1).toObject()["content"].toString();
+        QCOMPARE(messages.at(3).toObject()["role"].toString(), "tool");
+        QCOMPARE(messages.at(3).toObject()["tool_name"].toString(), "list_apps");
+        QVERIFY(messages.at(3).toObject()["content"].toString().contains("newly-installed.desktop"));
         QVERIFY(prompt.contains(lane->task));
         const auto options = request["format"].toObject()["properties"].toObject()["app"]
                                  .toObject()["enum"].toArray();
-        QCOMPARE(options, QJsonArray({"Browser", "Calc", "Files", "Draft"}));
+        QVERIFY(options.contains("newly-installed.desktop"));
+        QVERIFY(!options.contains("chromium.desktop"));
         QVERIFY(backend.submit("Trip", "Move ticket.txt into Travel"));
         // During a new choice the previous app is only a display value.
         auto saved = lane->snapshot();
@@ -294,19 +312,29 @@ sys.stdin.read()
         Lane interrupted("Interrupted");
         interrupted.restore(saved);
         QVERIFY(!interrupted.busy() && !interrupted.problem.isEmpty());
-        QTRY_COMPARE(lane->report, "Files");
+        QTRY_COMPARE(lane->report, "folio.desktop");
         lane->task = "Research flights online";
         QVERIFY(backend.submit("Trip", "run"));
         QTRY_COMPARE(lane->question, "Which URL?");
         QVERIFY(backend.submit("Trip", "Write a note instead"));
         QTRY_COMPARE(lane->draft, "Example text");
         QCOMPARE(lane->application(), "Draft");
-        const auto answer = model.requests.at(3)["messages"].toArray().last().toObject()["content"].toString();
+        const auto answer = model.requests.at(3)["messages"].toArray().at(1).toObject()["content"].toString();
         QVERIFY(answer.contains("Which URL?") && answer.contains("Write a note instead"));
         QVERIFY(backend.submit("Trip", "run"));
         QTRY_VERIFY(!lane->problem.isEmpty());
         QVERIFY(!lane->running && !lane->busy());
         QCOMPARE(model.requests.size(), 6);
+        QCOMPARE(model.discoveryRequests.size(), 5);
+        lane->task = "Open the new GUI";
+        model.results << QJsonObject{{"app", "newly-installed.desktop"}} << QJsonObject{{"app", "writer.desktop"}};
+        QVERIFY(backend.submit("Trip", "run"));
+        QTRY_COMPARE(lane->report, "newly-installed.desktop");
+        QCOMPARE(lane->application(), "Test GUI");
+        lane->task = "open libreoffice and create a press release for deskchoir";
+        QVERIFY(backend.submit("Trip", "run"));
+        QTRY_COMPARE(lane->report, "writer.desktop");
+        QCOMPARE(lane->draft, "Example text");
     }
 
     void queueSleepsAndResumes() {
@@ -665,7 +693,7 @@ for msg in sys.stdin:
 )"));
         QVERIFY(QFile::setPermissions(agent, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
         auto *joined = backend.lanes().first();
-        model.results << QJsonObject{{"app", "Calc"}};
+        model.results << QJsonObject{{"app", "spread.desktop"}};
         QVERIFY(backend.submit(joined->name, "run"));
         auto showFrame = [joined](Qt::GlobalColor color) {
             QImage image(640, 400, QImage::Format_RGB32);

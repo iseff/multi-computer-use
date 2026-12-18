@@ -127,7 +127,7 @@ QJsonObject Lane::snapshot() const {
 
 void Lane::restore(const QJsonObject &data) {
     const auto savedApp = data["app"].toString();
-    if (savedApp == "Browser" || savedApp == "Calc" || savedApp == "Files") app = savedApp;
+    if (!savedApp.isEmpty()) app = savedApp; // Display only. A new run rediscovers launchers.
     const QUuid id(data["folderId"].toString());
     if (!id.isNull()) folderId = id.toString(QUuid::WithoutBraces);
     report = data["report"].toString();
@@ -159,6 +159,12 @@ void Lane::sleep() {
 
 void Lane::release() {
     watchdog.stop();
+    if (discovery) {
+        auto *old = std::exchange(discovery, nullptr);
+        old->disconnect(this);
+        old->kill();
+        old->deleteLater();
+    }
     if (reply) {
         auto *old = std::exchange(reply, nullptr);
         old->abort();
@@ -205,35 +211,80 @@ void Lane::activate(QNetworkAccessManager &network, const QString &program) {
         return;
     }
 
-    const auto system = QStringLiteral(
-        "Choose the one application needed for the requested outcome. "
-        "Browser reads or researches public web pages in Chromium, including requests missing a URL. "
-        "Calc creates spreadsheets, budgets and data tables in LibreOffice. "
-        "Files creates folders and organizes or moves documents in Folio. "
-        "Draft writes or edits prose, messages and notes. A mention of a file or URL alone does not "
-        "require opening it. Interpret a reply in the context of the previous question. "
-        "A new instruction takes priority over the original task. Only return the app name as JSON.");
     const QJsonObject context{{"task", task}, {"previous_question", question},
                               {"instruction_or_answer", instruction}};
-    const QJsonArray apps{"Browser", "Calc", "Files", "Draft"};
-    const QJsonObject choice{{"type", "string"}, {"enum", apps}};
-    const QJsonObject schema{{"type", "object"}, {"required", QJsonArray{"app"}},
-                             {"properties", QJsonObject{{"app", choice}}}};
-    askModel(network, system, context, schema, [this, &network, program, apps](const QJsonObject &result) {
-        const auto selected = result["app"];
-        if (!apps.contains(selected)) {
-            fail(tr("The model did not choose a supported app. Try again."));
+    const QString system = QStringLiteral(
+        "First call list_apps to see which programs are available on this private desktop. "
+        "Then select the installed desktop ID that fulfills the request. Respect named applications. "
+        "For a suite choose its document-specific component, e.g. Writer for text documents, "
+        "Calc for a table. Prefer Chromium for web research and Files for moving files. "
+        "Draft is only for plain text replies or notes in Deskchoir, never for a requested application. "
+        "Use Unavailable if a requested application is missing. New instructions override the original task.");
+    QJsonArray messages{QJsonObject{{"role", "system"}, {"content", system}},
+                        QJsonObject{{"role", "user"}, {"content", QString::fromUtf8(encode(context))}}};
+    const QJsonObject function{{"name", "list_apps"},
+                               {"description", "List installed GUI launchers in this workspace."},
+                               {"parameters", QJsonObject{{"type", "object"}, {"properties", QJsonObject{}}}}};
+    const QJsonArray tools{QJsonObject{{"type", "function"}, {"function", function}}};
+    chat(network, messages, {{"tools", tools}}, [this, &network, program, messages](const QJsonObject &answer) mutable {
+        auto calls = answer["tool_calls"].toArray();
+        if (calls.size() != 1 || calls.first().toObject()["function"].toObject()["name"] != "list_apps") {
+            fail(tr("The model did not request the installed apps. Try again."));
             return;
         }
-        app = selected.toString();
-        report.clear();
-        if (app != "Draft") question.clear();
-        openDesktop(network, program);
+        messages.append(answer);
+        listApps(network, program, messages);
     });
     emit changed();
 }
 
-void Lane::openDesktop(QNetworkAccessManager &network, const QString &program) {
+void Lane::listApps(QNetworkAccessManager &network, const QString &program, QJsonArray messages) {
+    preview = tr("Checking installed apps");
+    emit previewChanged();
+    discovery = new QProcess(this);
+    connect(discovery, &QProcess::errorOccurred, this, [this] { fail(discovery->errorString()); });
+    connect(discovery, &QProcess::finished, this, [this, &network, program, messages](int status) mutable {
+        watchdog.stop();
+        auto *process = std::exchange(discovery, nullptr);
+        process->deleteLater();
+        auto catalog = QJsonDocument::fromJson(process->readAllStandardOutput()).object();
+        if (status || catalog.isEmpty()) {
+            fail(tr("Could not list installed desktop apps."));
+            return;
+        }
+        messages.append(QJsonObject{{"role", "tool"}, {"tool_name", "list_apps"},
+                                    {"content", QString::fromUtf8(encode(catalog))}});
+        messages.append(QJsonObject{{"role", "user"}, {"content", "Choose the desktop ID now. Return JSON."}});
+        auto ids = QJsonArray::fromStringList(catalog.keys());
+        ids.append("Draft");
+        ids.append("Unavailable");
+        const QJsonObject choice{{"type", "string"}, {"enum", ids}};
+        const QJsonObject schema{{"type", "object"}, {"required", QJsonArray{"app"}},
+                                 {"properties", QJsonObject{{"app", choice}}}};
+        preview.clear();
+        emit previewChanged();
+        chat(network, messages, {{"format", schema}}, [this, &network, program, catalog](const QJsonObject &answer) {
+            const auto result = QJsonDocument::fromJson(answer["content"].toString().toUtf8()).object();
+            const auto id = result["app"].toString();
+            if (id == "Unavailable") {
+                fail(tr("The requested app is unavailable on this desktop."));
+                return;
+            }
+            if (id != "Draft" && !catalog.contains(id)) {
+                fail(tr("The model did not choose a supported app. Try again."));
+                return;
+            }
+            app = id == "Draft" ? id : catalog[id].toString();
+            report.clear();
+            if (app != "Draft") question.clear();
+            openDesktop(network, program, id);
+        });
+    });
+    watchdog.start(15000);
+    discovery->start(program, {"--list-apps"});
+}
+
+void Lane::openDesktop(QNetworkAccessManager &network, const QString &program, const QString &id) {
     desktop = new QProcess(this);
     connect(desktop, &QProcess::readyReadStandardOutput, this, [this] {
         while (desktop && desktop->canReadLine()) {
@@ -268,7 +319,7 @@ void Lane::openDesktop(QNetworkAccessManager &network, const QString &program) {
         }
         desktop->setStandardErrorFile(QProcess::nullDevice());
         desktop->start(QFileInfo(program).dir().filePath("agent.py"), {folder()});
-        desktop->write(encode({{"app", app}, {"task", task}, {"reply", instruction}}) + '\n');
+        desktop->write(encode({{"desktop_id", id}, {"task", task}, {"reply", instruction}}) + '\n');
     }
     emit changed();
 }
@@ -336,20 +387,27 @@ void Lane::generate(QNetworkAccessManager &network) {
 
 void Lane::askModel(QNetworkAccessManager &network, const QString &system, const QJsonObject &context,
                     const QJsonObject &schema, std::function<void(const QJsonObject &)> accept) {
-    const QJsonArray chat{QJsonObject{{"role", "system"}, {"content", system}},
+    const QJsonArray messages{QJsonObject{{"role", "system"}, {"content", system}},
                           QJsonObject{{"role", "user"}, {"content", QString::fromUtf8(encode(context))}}};
+    chat(network, messages, {{"format", schema}}, [accept](const QJsonObject &answer) {
+        accept(QJsonDocument::fromJson(answer["content"].toString().toUtf8()).object());
+    });
+}
+
+void Lane::chat(QNetworkAccessManager &network, QJsonArray messages, const QJsonObject &options,
+                std::function<void(const QJsonObject &)> accept) {
     QNetworkRequest req(QUrl("http://127.0.0.1:11434/api/chat"));
     req.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
     req.setTransferTimeout(240000);
     req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
-    reply = network.post(req, encode({{"model", "qwen3:8b"},
-                                      {"messages", chat},
-                                      {"format", schema},
-                                      {"think", false},
-                                      {"stream", false},
-                                      {"options", QJsonObject{{"num_predict", choosing() ? 32 : 420},
-                                                              {"temperature", choosing() ? 0.0 : 0.4},
-                                                              {"num_thread", 5}}}}));
+    auto body = options;
+    body.insert("model", "qwen3:8b");
+    body.insert("messages", messages);
+    body.insert("think", false);
+    body.insert("stream", false);
+    body.insert("options", QJsonObject{{"num_predict", choosing() ? 100 : 420},
+                                       {"temperature", choosing() ? 0.0 : 0.4}, {"num_thread", 5}});
+    reply = network.post(req, encode(body));
     connect(reply, &QNetworkReply::finished, this, [this, response = reply, accept = std::move(accept)] {
         response->deleteLater();
         if (reply != response) return;
@@ -359,9 +417,7 @@ void Lane::askModel(QNetworkAccessManager &network, const QString &system, const
             return;
         }
         const auto body = QJsonDocument::fromJson(response->readAll()).object();
-        const auto content = body["message"].toObject()["content"].toString();
-        const auto result = QJsonDocument::fromJson(content.toUtf8()).object();
-        accept(result);
+        accept(body["message"].toObject());
     });
 }
 

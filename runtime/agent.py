@@ -13,6 +13,7 @@ import urllib.request
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import catalog
 import relay
 
 STRING = {'type': 'string'}
@@ -117,6 +118,61 @@ class Agent:
                                      verified=self.history, **state), schema)
         self.guard()
         return answer
+
+    def writer(self, state):
+        plan = self.plan(
+            'Create a finished short document in LibreOffice Writer. Supply a descriptive title and '
+            '2 to 5 concise paragraphs of final prose. No Markdown, commentary or placeholders. '
+            'Never invent quotes, contact details, dates or claims. If writing about Deskchoir itself, '
+            'it is a local Linux prototype that runs AI workers on separate private desktops. Users '
+            'can join live windows and answer questions in one inbox. It uses a local Ollama model. '
+            'This is a single-computer prototype. Avoid hype, security promises, release announcements '
+            'for a finished product, and claims about teams or multiple devices. Include a concrete '
+            'example when possible.',
+            object_schema(title=STRING, paragraphs=array(STRING, 5)), document=state['document'])
+        lines = [' '.join(line.split()) for line in [plan['title'], *plan['paragraphs']]]
+        if len(lines) < 2 or any(not line or len(line) > 1200 for line in lines):
+            raise ValueError('Writer needs a heading and short paragraphs.')
+        for index, line in enumerate(lines):
+            emit(status=f'Writing and saving section {index + 1} of {len(lines)}')
+            self.action(paragraph=line, index=index)
+        verified = self.action(observe=True)
+        if verified['paragraphs'] != lines:
+            raise ValueError('The document changed. Check the saved text in Writer.')
+        self.action(key='ctrl+Home')
+        return {'done': f"Saved and verified {state['document']} in Writer."}
+
+    def general(self, state):
+        # A simple launch is complete as soon as the requested window has focus.
+        request = (self.job.get('reply') or self.job['task']).strip().casefold().rstrip('.!')
+        target = re.sub(r'^(?:please )?(?:open|launch|start) (?:the )?', '', request)
+        if target in (state['launcher'].casefold(), state['title'].casefold()):
+            return {'done': 'Opened ' + state['launcher']}
+        for _ in range(10):
+            plan = self.plan(
+                'The requested application has opened. For a launch-only request finish immediately. '
+                'Otherwise choose one GUI action. Type one line of text, press one key or shortcut '
+                '(e.g. Return or ctrl+a), or click a visible word using its exact text. Do not invoke '
+                'commands or open another program. Finish only when the screen confirms the result. '
+                'Ask the user if blocked. For finish or ask give a concise message in value.',
+                object_schema(action={'type': 'string', 'enum': ['finish', 'ask', 'key', 'text', 'click']},
+                              value=STRING), desktop=state)
+            action, value = plan['action'], plan['value'].strip()
+            if action == 'ask':
+                return {'question': value or 'How should I proceed?'}
+            if action == 'finish':
+                if not self.history:
+                    return {'done': 'Opened ' + state['launcher']}
+                return {'done': value or 'Review the desktop.'}
+            if (not value or len(value) > 300 or not value.isprintable()
+                    or (action == 'key' and not re.fullmatch(r'(?i)(?:(?:ctrl|alt|shift)\+)*[a-z0-9_]+', value))):
+                raise ValueError('Invalid GUI input')
+            emit(status='Using ' + state['title'])
+            state = self.action(**{'word' if action == 'click' else action: value})
+            self.history.append({action: value})
+            if not state['focused']:
+                raise ValueError('The application lost focus')
+        raise ValueError('Reached the GUI action limit. Review the desktop.')
 
     def calc(self, state):
         plan = self.plan(
@@ -228,12 +284,14 @@ class Agent:
                 raise ValueError(ready.get('error', 'Desktop did not start'))
             app = self.job['app']
             emit(status='Opening ' + app)
-            state = self.action(open=app, url=self.links[0] if self.links else '')
+            state = self.action(open=app, desktop_id=self.job.get('desktop_id'), url=self.links[0] if self.links else '')
             for _ in range(8):
                 try:
                     if not state['focused']:
                         raise ValueError('The application lost focus')
-                    result = {'Calc': self.calc, 'Files': self.files, 'Browser': self.browse}[app](state)
+                    perform = {'Writer': self.writer, 'Calc': self.calc, 'Files': self.files,
+                               'Browser': self.browse}.get(app, self.general)
+                    result = perform(state)
                     self.guard()
                     emit(**result)
                     return
@@ -242,8 +300,8 @@ class Agent:
                     while self.held or time.monotonic() - self.last_input < 1.5:
                         time.sleep(.2)
                     self.observed = self.revision
-                    if app == 'Calc':
-                        emit(question='You edited the sheet. Save your changes with Ctrl+S. What should go in a new sheet?')
+                    if app in ('Writer', 'Calc'):
+                        emit(question='You edited the document. Save with Ctrl+S. What should go in a new document?')
                         return
                     state = self.action(observe=True)
             raise ValueError('Frequent edits. Run again when ready.')
@@ -253,16 +311,20 @@ class Agent:
 
 def main():
     job = json.loads(input())
+    if 'desktop_id' in job:
+        job['app'] = catalog.ADAPTERS.get(job['desktop_id'], 'Desktop')
     links = relay.destinations(job['task'] + ' ' + job.get('reply', '')) if job['app'] == 'Browser' else []
     if job['app'] == 'Browser' and not links:
         emit(question='Which public HTTPS URL should I read?')
         sys.stdin.read()
         return
     with tempfile.TemporaryDirectory(prefix='deskchoir-') as tmp:
-        # Browser profiles and downloads are disposable and cannot see project files.
-        args = [str(Path(__file__).with_name('sandbox')), tmp + '/empty' if links else sys.argv[1]]
-        if links:
+        # Unrecognized launchers get no workspace mount or network.
+        isolated = job['app'] in ('Browser', 'Desktop')
+        args = [str(Path(__file__).with_name('sandbox')), tmp + '/empty' if isolated else sys.argv[1]]
+        if isolated:
             os.mkdir(args[1])
+        if links:
             relay.start(tmp + '/socket', links)
             args.append(tmp + '/socket')
         child = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE)

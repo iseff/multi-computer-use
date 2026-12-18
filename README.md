@@ -10,20 +10,24 @@ Open **Deskchoir** from the launcher and click **Try 3 desktops** or press **Ctr
 
 Click a screenshot or **Join** to open that desktop in a separate window. You can join several at once. Click and type in the viewer. Scroll sends arrow keys. The viewer keeps the previous frame visible while the next one loads. It refreshes a few times a second and supports left clicks and common key combinations. It has no drag, right-click, audio or host clipboard bridge.
 
-**Hold agent** pauses decisions after the current action and keeps human input active. **Leave** closes the viewer. **Stop** ends that desktop, including unsaved changes. Save manual edits first. Each desktop has a separate keyboard and pointer. Within one desktop, human and agent actions take turns on the same input stream. A human edit invalidates a pending decision. Browser and Files read the desktop again. Calc hands the sheet back for review to avoid writing over your changes. Other desktops keep running.
+**Hold agent** pauses decisions after the current action and keeps human input active. **Leave** closes the viewer. **Stop** ends that desktop, including unsaved changes. Save manual edits first. Each desktop has a separate keyboard and pointer. Within one desktop, human and agent actions take turns on the same input stream. A human edit invalidates a pending decision. Browser and Files read the desktop again. Writer and Calc hand documents back for review to avoid writing over your changes. Other desktops keep running.
 
 ## Your own tasks
 
-Press **Ctrl+N**, name the workspace and describe the result you want. Press **Run**. The local model reads your current task and any reply, then chooses one of the four workers below before opening a desktop. You can change tasks in the same workspace. Each new run makes a fresh choice. Use **•••** to rename the workspace.
+Press **Ctrl+N**, name the workspace and describe the result you want. Press **Run**. The local model calls `list_apps` on the private desktop and chooses a launcher from the results using your task and any reply. Deskchoir checks the selected ID against the installed launchers again at launch. You can name the app directly, for example “Open LibreOffice and create a press release for Deskchoir.” You can change tasks in the same workspace. Each new run makes a fresh choice. Use **•••** to rename the workspace.
 
-| Worker | What it can do |
+The catalog comes from GIO’s graphical desktop entries under `/usr/share/applications` that are executable in the sandbox. Hidden launchers, terminal-only commands, personal launchers and apps outside the sandbox are excluded. Installed apps can still require host services or hardware that the private desktop cannot access. To inspect the current catalog run `runtime/sandbox --list-apps` from the repository.
+
+| App | What it can do |
 | --- | --- |
-| Browser | Read up to six public HTTPS URLs in Chromium, find text, scroll and answer with an excerpt and source. Include the full URL in your task. JavaScript is disabled in the research profile. Some pages need scripts or additional domains. Verify the model’s interpretation of the excerpt. |
-| Calc | Type a small plain table into a new spreadsheet and save and read back each row. Use up to six columns and 14 data rows, short English labels and positive numbers. Formulas and styling are unsupported. |
+| Chromium | Read up to six public HTTPS URLs in Chromium, find text, scroll and answer with an excerpt and source. Include the full URL in your task. JavaScript is disabled in the research profile. Some pages need scripts or additional domains. Verify the model’s interpretation of the excerpt. |
+| LibreOffice Writer | Create a new editable `.odt` document with a heading and short paragraphs. The agent pastes plain text through the private clipboard, saves in Writer and checks the saved text after each section. |
+| LibreOffice Calc | Type a small plain table into a new spreadsheet and save and read back each row. Use up to six columns and 14 data rows, short English labels and positive numbers. Formulas and styling are unsupported. |
 | Files | Use Folio to create folders and move individual files from the workspace root into them. Click **Folder** and add copies before starting. Use simple, distinct names. The worker checks the clipboard selection and resulting path. |
-| Draft | Add short paragraphs to a shared editor. The editor stays editable during generation. |
+| Other graphical apps | Launch using the installed desktop entry. The agent can inspect screen text, click unique visible labels, type and send shortcuts for up to ten actions. Check results in **Join**. These apps use a disposable folder and have no external network access. |
+| Deskchoir Draft | Add short paragraphs to a shared editor. The editor stays editable during generation. |
 
-**Folder** opens the persistent workspace directory, including Calc’s flat OpenDocument spreadsheets. Each run creates a new sheet. Removing a workspace leaves its files on disk. Keep originals outside these folders. Chromium has a separate disposable download directory.
+**Folder** opens the persistent workspace directory, including Writer documents and Calc’s flat OpenDocument spreadsheets. Each office run creates a fresh file. Save any manual edits before leaving. Removing a workspace leaves its files on disk. Keep originals outside these folders. Chromium has a separate disposable download directory.
 
 **Run** starts one task. **Run all** (Ctrl+Enter) starts eligible tasks. Leave a joined desktop before running another task there. A completed desktop stays available until you stop it, run a new task or another queued workspace needs the slot. Joined desktops are pinned.
 
@@ -57,15 +61,15 @@ Use one instance at a time. Files live under `$XDG_DATA_HOME/deskchoir/workspace
 
 ## Runtime
 
-The local controller sends the task and relevant observations to Ollama at `127.0.0.1:11434` using `qwen3:8b`. The model reads text extracted from screenshots and application state, including page selections, filenames or saved cells. It chooses among constrained actions. No model output is executed as a shell command. Generated content can still be incorrect. The GUI verifies delivery and the application state, not factual accuracy.
+The local controller sends the task and relevant observations to Ollama at `127.0.0.1:11434` using `qwen3:8b`. The model reads text extracted from screenshots and application state, including page selections, filenames or saved cells. It chooses among constrained actions. The launcher accepts a desktop ID from the catalog and takes no command line from the model. As with manual input, entering text into a terminal can run commands within the sandbox. Generated content can still be incorrect. The GUI verifies delivery and the application state, not factual accuracy.
 
 Each job starts Hyprland under headless Sway inside Bubblewrap with a private network namespace, runtime directory, home and GPU render node access. A compatibility adapter requests xdg-shell 6 in the parent. Nothing loads into the host compositor. Cua and wtype operate on the private display. Draft mode uses the Cua background seat with terminal readback. See the [initial investigation](CUA-FINDINGS.md).
 
-Chromium has a fresh profile and a local HTTPS tunnel restricted to public addresses for the exact hosts in the task or reply. It can send traffic to those hosts. The tunnel does not inspect HTTPS contents or limit HTTP methods. Use trusted public pages only. Only Files and Calc get a writable mount of their workspace folder. This experimental boundary shares the host kernel and GPU. Avoid untrusted documents and sensitive data.
+Chromium has a fresh profile and a local HTTPS tunnel restricted to public addresses for the exact hosts in the task or reply. It can send traffic to those hosts. The tunnel does not inspect HTTPS contents or limit HTTP methods. Use trusted public pages only. Only Files, Writer and Calc get a writable mount of their workspace folder. This experimental boundary shares the host kernel and GPU. Avoid untrusted documents and sensitive data.
 
 ## Build and verify
 
-Tested on ARM64 Omarchy 4.6.1 with Hyprland 0.57.2. Requires the matching Hyprland headers and compiler, CMake, Ninja, pkg-config, Qt 6.8 or newer with Quick, Quick Controls, SVG, Wayland and Test, Git, pacman with Omarchy's cua-driver-bin package, curl, bsdtar, Bubblewrap, D-Bus, Sway with wlroots, Foot, Chromium, LibreOffice with GTK 3, Folio, socat, grim, wtype, wl-clipboard, Tesseract with English data, Python 3, and a local Ollama server with qwen3:8b. The default render device is `/dev/dri/renderD128`. Override with `DESKCHOIR_RENDER_NODE` if needed.
+Tested on ARM64 Omarchy 4.6.1 with Hyprland 0.57.2. Requires the matching Hyprland headers and compiler, CMake, Ninja, pkg-config, Qt 6.8 or newer with Quick, Quick Controls, SVG, Wayland and Test, Git, pacman with Omarchy's cua-driver-bin package, curl, bsdtar, Bubblewrap, D-Bus, Sway with wlroots, Foot, Chromium, LibreOffice with GTK 3, Folio, socat, grim, wtype, wl-clipboard, Tesseract with English data, Python 3 with PyGObject and GIO, and a local Ollama server with qwen3:8b. The default render device is `/dev/dri/renderD128`. Override with `DESKCHOIR_RENDER_NODE` if needed.
 
 ```sh
 bin/prepare
@@ -76,4 +80,4 @@ timeout 90 python tests/computer.py --online
 cmake --install build --prefix ~/.local
 ```
 
-`bin/prepare` fetches a pinned Cua revision, builds and tests the plugin, and extracts a repository-checksummed driver into the ignored `.runtime` directory. Run it again and reinstall after Hyprland or toolchain changes. It does not modify system packages. Omit `--online` to skip the public browser request. The computer test exercises desktop snapshots, a file move, saved cells and joined input. The parallel test verifies overlapping text input and application readback across three isolated desktops without a model. The offscreen Qt tests exercise editing, selection, keyboard navigation, routing, persistence, pause and failed delivery.
+`bin/prepare` fetches a pinned Cua revision, builds and tests the plugin, and extracts a repository-checksummed driver into the ignored `.runtime` directory. Run it again and reinstall after Hyprland or toolchain changes. It does not modify system packages. Omit `--online` to skip the public browser request. The computer test exercises desktop snapshots, app discovery, generic launching when Calculator is installed, a file move, saved Writer text, saved cells and joined input. The parallel test verifies overlapping text input and application readback across three isolated desktops without a model. The offscreen Qt tests exercise editing, selection, keyboard navigation, routing, persistence, pause and failed delivery.

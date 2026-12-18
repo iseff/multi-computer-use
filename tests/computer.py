@@ -1,4 +1,4 @@
-"""Exercise three real desktop applications. Pass --online to include the live route page."""
+"""Exercise real desktop applications. Pass --online to include the live route page."""
 import json
 import subprocess
 import sys
@@ -10,6 +10,8 @@ from pathlib import Path
 runtime = Path(__file__).resolve().parents[1] / 'runtime'
 sys.path.insert(0, str(runtime))
 import relay
+from zipfile import ZipFile
+from xml.etree import ElementTree
 
 
 def exercise(app):
@@ -44,9 +46,19 @@ def exercise(app):
 
             try:
                 start = time.monotonic()
-                state = action(open=app, url=url)
+                ids = {'Writer': 'libreoffice-writer.desktop', 'Desktop': 'omacalc.desktop'}
+                state = action(open=app, url=url, desktop_id=ids.get(app))
                 assert state['focused'] and state['screen'], state
-                if app == 'Calc':
+                if app == 'Desktop':
+                    assert 'calc' in state['title'].lower(), state
+                elif app == 'Writer':
+                    lines = ['Deskchoir Press Release', 'Work together — in separate desktops.']
+                    for index, line in enumerate(lines):
+                        assert action(paragraph=line, index=index)['verified'] == line
+                    with ZipFile(work / state['document']) as doc:
+                        page = ElementTree.fromstring(doc.read('content.xml'))
+                        assert all(line in ''.join(page.itertext()) for line in lines)
+                elif app == 'Calc':
                     rows = [['Item', 'Price'], ['Train', '120'], ['Hotel', '300']]
                     for i, row in enumerate(rows):
                         assert action(row=row, index=i)['verified'] == row
@@ -77,8 +89,12 @@ def exercise(app):
                 proc.kill()
 
 
-with ThreadPoolExecutor(max_workers=3) as pool:
-    apps = ['Files', 'Calc']
+catalog = json.loads(subprocess.check_output([runtime / 'sandbox', '--list-apps']))
+assert 'libreoffice-writer.desktop' in catalog
+with ThreadPoolExecutor(max_workers=5) as pool:
+    apps = ['Files', 'Calc', 'Writer']
+    if 'omacalc.desktop' in catalog:
+        apps.append('Desktop')
     if '--online' in sys.argv:
         apps.append('Browser')
     spans = list(pool.map(exercise, apps))

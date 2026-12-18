@@ -44,6 +44,32 @@ class ControllerTests(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
 
+    def test_launcher_needs_no_extra_click(self):
+        worker = agent.Agent(None, {'task': 'Open Example App'}, [])
+        with patch.object(worker, 'plan') as plan:
+            result = worker.general({'launcher': 'Example App', 'title': 'Untitled'})
+            self.assertEqual(result, {'done': 'Opened Example App'})
+            plan.assert_not_called()
+
+    def test_generic_input_uses_current_observation(self):
+        worker = agent.Agent(None, {'task': 'Show the About panel'}, [])
+        observations = [{'focused': True, 'title': 'Example', 'screen': 'Version 2'}]
+        plans = [{'action': 'click', 'value': 'About'}, {'action': 'finish', 'value': 'Version 2'}]
+        with patch.object(worker, 'plan', side_effect=plans) as plan, patch.object(agent, 'emit'), \
+                patch.object(worker, 'action', side_effect=observations) as action:
+            result = worker.general({'launcher': 'Example', 'title': 'Example', 'screen': 'About'})
+            action.assert_called_once_with(word='About')
+            self.assertEqual(plan.call_args.kwargs['desktop'], observations[0])
+            self.assertEqual(result['done'], 'Version 2')
+
+    def test_writer_requires_verified_text(self):
+        worker = agent.Agent(None, {}, [])
+        plan = {'title': 'Hello', 'paragraphs': ['World']}
+        with patch.object(worker, 'plan', return_value=plan), patch.object(agent, 'emit'), \
+                patch.object(worker, 'action', return_value={'paragraphs': ['Hello']}):
+            with self.assertRaisesRegex(ValueError, 'changed'):
+                worker.writer({'document': 'Document-1.odt'})
+
     def test_malformed_sheet_is_rejected_before_typing(self):
         worker = agent.Agent(None, {}, [])
         result = dict(columns=['Item'], records=[['Bus'], ['=1+2']], question='')

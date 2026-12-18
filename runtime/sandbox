@@ -6,7 +6,10 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 render=${DESKCHOIR_RENDER_NODE:-/dev/dri/renderD128}
 [[ $render =~ ^/dev/dri/renderD[0-9]+$ && -c $render ]] || { echo 'No render node' >&2; exit 1; }
 extra=()
-if [[ -n ${1:-} ]]; then extra=(--bind "$1" /out/work); fi
+entry=desktop.py
+if [[ ${1:-} == --list-apps ]]; then
+    entry=catalog.py
+elif [[ -n ${1:-} ]]; then extra=(--bind "$1" /out/work); fi
 if [[ -S ${2:-} ]]; then extra+=(--ro-bind "$2" /out/relay); fi
 exec bwrap --die-with-parent --unshare-all --ro-bind /usr /usr --ro-bind /etc /etc \
     --ro-bind /sys /sys --symlink usr/lib /lib --symlink usr/bin /bin --dev /dev --tmpfs /dev/shm \
@@ -18,4 +21,4 @@ exec bwrap --die-with-parent --unshare-all --ro-bind /usr /usr --ro-bind /etc /e
     --setenv LIBSEAT_BACKEND noop --setenv AQ_DRM_DEVICES /dev/dri/none \
     --setenv XDG_CURRENT_DESKTOP Hyprland --setenv HYPRLAND_NO_SD_NOTIFY 1 \
     --setenv PYTHONPATH /deps --setenv DESKCHOIR_RENDER_NODE "$render" \
-    dbus-run-session -- python -u /app/desktop.py
+    dbus-run-session -- python -u /app/"$entry"

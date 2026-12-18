@@ -1,5 +1,6 @@
 """GUI actions and observations. This module runs *inside* the private desktop."""
 import base64
+import struct
 import json
 import os
 import re
@@ -9,7 +10,9 @@ import threading
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from zipfile import ZipFile
 
+import catalog
 from headless import Driver, wait_for
 
 ROOT = Path('/out/work')
@@ -19,6 +22,33 @@ output_lock = threading.Lock()
 def emit(**data):
     with output_lock:
         print(json.dumps(data), flush=True)
+
+
+def blank_document(path):
+    # Seed only an empty OpenDocument file. Writer handles all edits and saves.
+    mime = 'application/vnd.oasis.opendocument.text'
+    with ZipFile(path, 'x') as doc:
+        doc.writestr('mimetype', mime)
+        doc.writestr('META-INF/manifest.xml', f"""
+          <manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0"
+                             manifest:version="1.3">
+            <manifest:file-entry manifest:full-path="/" manifest:media-type="{mime}"/>
+            <manifest:file-entry manifest:full-path="content.xml" manifest:media-type="text/xml"/>
+          </manifest:manifest>""")
+        doc.writestr('content.xml', """
+          <office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+                                   xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"
+                                   office:version="1.3">
+            <office:body><office:text><text:p/></office:text></office:body>
+          </office:document-content>""")
+
+
+def read_document(path):
+    text = '{urn:oasis:names:tc:opendocument:xmlns:text:1.0}'
+    with ZipFile(path) as doc:
+        content = ET.fromstring(doc.read('content.xml'))
+    return [''.join(element.itertext()) for element in content.iter()
+            if element.tag in (text + 'p', text + 'h') and ''.join(element.itertext())]
 
 
 def read_sheet(path):
@@ -45,7 +75,7 @@ class Computer:
         # last keyboard disappears when a one-shot virtual input client exits.
         self.launch('wtype', '-s', '2147483647')
         self.app = None
-        self.sheet = None
+        self.office = None
         time.sleep(.2)
 
     def launch(self, *args):
@@ -68,20 +98,28 @@ class Computer:
                 pass
             time.sleep(.35)
 
-    def open(self, app, url=''):
+    def open(self, app, url='', desktop_id=None):
         self.app = app
-        if app == 'Calc':
+        if desktop_id:
+            launcher = catalog.installed().get(desktop_id)
+            if not launcher or catalog.ADAPTERS.get(desktop_id, 'Desktop') != app:
+                raise ValueError('The selected launcher is no longer available')
+        if app in ('Calc', 'Writer'):
             for i in range(1, 10000):
-                self.sheet = ROOT / f'Sheet-{i}.fods'
+                path = ROOT / (f'Document-{i}.odt' if app == 'Writer' else f'Sheet-{i}.fods')
                 try:
-                    with self.sheet.open('xb') as out:
-                        out.write(Path('/app/blank.fods').read_bytes())
+                    if app == 'Writer':
+                        blank_document(path)
+                    else:
+                        with path.open('xb') as out:
+                            out.write(Path('/app/blank.fods').read_bytes())
+                    self.office = path
                     break
                 except FileExistsError:
                     continue
             else:
-                raise ValueError('Too many sheets')
-            self.launch('libreoffice', '--norestore', '--nologo', '--nofirststartwizard', str(self.sheet))
+                raise ValueError('Too many documents')
+            self.launch('libreoffice', '--norestore', '--nologo', '--nofirststartwizard', str(self.office))
         elif app == 'Files':
             self.launch('folio', str(ROOT))
         elif app == 'Browser':
@@ -90,22 +128,33 @@ class Computer:
                         '--no-first-run', '--no-default-browser-check', '--disable-background-networking',
                         '--blink-settings=scriptEnabled=false', '--disable-sync', '--disable-quic', '--user-data-dir=/out/chrome',
                         '--proxy-server=http://127.0.0.1:8080', '--proxy-bypass-list=<-loopback>', url)
+        elif app == 'Desktop' and desktop_id:
+            # Use the registered launcher with no model-supplied command line.
+            self.launch('gio', 'launch', launcher.get_filename())
+            window = wait_for(lambda: self.session.json('activewindow').get('address'), 20,
+                              f'{launcher.get_name()} did not open a window')
+            self.window = window
+            self.launcher = launcher.get_name()
         else:
             raise ValueError('Unknown application')
         wait_for(lambda: self.focused(), 20, 'Application did not open')
         time.sleep(2 if app == 'Browser' else .65)
         threading.Thread(target=self.frames, daemon=True).start()
-        if app == 'Calc':
-            return wait_for(self.grid, 28, 'Calc did not display a grid')
+        if self.office:
+            return wait_for(self.office_ready, 28, f'{app} did not display the document')
         return self.observe()
 
-    def grid(self):
+    def office_ready(self):
         state = self.observe()
-        return state if 'Sheet' in state['screen'] and 'File' in state['screen'] else None
+        marker = 'Sheet' if self.app == 'Calc' else 'Edit'
+        return state if (state['focused'] and self.office.name in state['title']
+                         and marker in state['screen'] and 'File' in state['screen']) else None
 
     def focused(self):
         active = self.session.json('activewindow')
-        expected = {'Files': 'folio', 'Calc': 'libreoffice-calc', 'Browser': 'chromium-browser'}
+        if self.app == 'Desktop':
+            return active if active.get('address') == self.window else None
+        expected = {'Writer': 'libreoffice-writer', 'Files': 'folio', 'Calc': 'libreoffice-calc', 'Browser': 'chromium-browser'}
         return active if active.get('class') == expected[self.app] else None
 
     def input(self, action):
@@ -130,12 +179,27 @@ class Computer:
         if self.app == 'Files':
             state['files'] = sorted(p.name for p in ROOT.iterdir() if p.is_file() and not p.is_symlink())[:80]
             state['folders'] = sorted(p.name for p in ROOT.iterdir() if p.is_dir() and not p.is_symlink())[:80]
-        if self.sheet:
-            state.update(sheet=self.sheet.name, rows=read_sheet(self.sheet))
+        if self.app == 'Writer':
+            state.update(document=self.office.name, paragraphs=read_document(self.office))
+        if self.app == 'Calc':
+            state.update(sheet=self.office.name, rows=read_sheet(self.office))
         screenshot = self.run('grim', '-t', 'png', '-')
-        ocr = subprocess.run(['tesseract', 'stdin', 'stdout', '--psm', '11'], env=self.env,
+        options = ['tsv'] if self.app == 'Desktop' else []
+        ocr = subprocess.run(['tesseract', 'stdin', 'stdout', '--psm', '11', *options], env=self.env,
                              input=screenshot, capture_output=True, timeout=12, check=True)
-        state['screen'] = ocr.stdout.decode(errors='replace')[:2200]
+        if self.app == 'Desktop':
+            state['launcher'] = self.launcher
+            width, height = struct.unpack('>II', screenshot[16:24])
+            self.words = {}
+            for line in ocr.stdout.decode(errors='replace').splitlines()[1:]:
+                fields = line.split('\t', 11)
+                if len(fields) == 12 and fields[11].strip():
+                    x, y, w, h = map(int, fields[6:10])
+                    center = [(x + w / 2) / width, (y + h / 2) / height]
+                    self.words.setdefault(fields[11], []).append(center)
+            state['screen'] = ' '.join(self.words)[:2200]
+        else:
+            state['screen'] = ocr.stdout.decode(errors='replace')[:2200]
         return state
 
     def files(self, file, folder):
@@ -176,9 +240,33 @@ class Computer:
         self.run('wtype', '-s', '80', '-M', 'ctrl', '-k', 'l', '-m', 'ctrl', '-s', '200',
                  str(path), '-k', 'Return', '-s', '400')
 
+    def paragraph(self, value, index):
+        saved = read_document(self.office)
+        if len(saved) != index or self.office.name not in self.session.json('activewindow').get('title', ''):
+            raise ValueError('The Writer document changed during entry')
+        if not value or len(value) > 1200 or not value.isprintable():
+            raise ValueError('Use short plain text paragraphs')
+        modified = self.office.stat().st_mtime_ns
+        # Paste plain text through the private Wayland clipboard to preserve Unicode.
+        subprocess.run(['wl-copy', '--type', 'text/plain;charset=utf-8'], env=self.env,
+                       input=value.encode(), stdout=subprocess.DEVNULL, check=True, timeout=5)
+        if index:
+            self.input({'key': 'Return'})
+        if index < 2:
+            self.input({'key': 'ctrl+1' if not index else 'ctrl+0'})
+        self.input({'key': 'ctrl+v'})
+        time.sleep(.2)
+        self.input({'key': 'ctrl+s'})
+        paragraphs = wait_for(lambda: read_document(self.office)
+                              if self.office.stat().st_mtime_ns != modified else None,
+                              8, 'Writer did not save the document')
+        if paragraphs != saved + [value]:
+            raise ValueError('The saved document differs from the requested text. Check Writer.')
+        return {'verified': paragraphs[-1]}
+
     def row(self, values, index):
-        modified = self.sheet.stat().st_mtime_ns
-        saved = read_sheet(self.sheet)
+        modified = self.office.stat().st_mtime_ns
+        saved = read_sheet(self.office)
         if len(saved) != index:
             raise ValueError('The sheet changed during entry')
         args = ['-s', '80', '-M', 'ctrl', '-k', 'Home', '-m', 'ctrl', '-s', '100']
@@ -191,15 +279,15 @@ class Computer:
                 raise ValueError('Use short, plain text cells without formulas')
             args.extend(['-s', '30', value])
         self.run('wtype', *args, '-k', 'Return', '-s', '150', '-M', 'ctrl', '-k', 's', '-m', 'ctrl', '-s', '350')
-        rows = wait_for(lambda: read_sheet(self.sheet) if self.sheet.stat().st_mtime_ns != modified else None,
+        rows = wait_for(lambda: read_sheet(self.office) if self.office.stat().st_mtime_ns != modified else None,
                         6, 'Calc did not save the sheet')
         if len(rows) != index + 1 or rows[-1][:len(values)] != values:
             raise ValueError(f'Expected {values}, read {rows[-1:]}. Check the saved sheet.')
-        return {'verified': rows[-1], 'sheet': self.sheet.name}
+        return {'verified': rows[-1], 'sheet': self.office.name}
 
     def act(self, a):
         if 'open' in a:
-            return self.open(a['open'], a.get('url'))
+            return self.open(a['open'], a.get('url'), a.get('desktop_id'))
         if 'human' in a:
             self.input(a['human'])
             return {}
@@ -207,8 +295,15 @@ class Computer:
             return self.observe()
         if not self.focused():
             raise ValueError('An unexpected window has focus')
+        if 'word' in a and self.app == 'Desktop':
+            matches = self.words.get(a['word'], [])
+            if len(matches) != 1:
+                raise ValueError('The requested label is missing or ambiguous. Join to review.')
+            a = {'click': matches[0]}
         if 'folder' in a and self.app == 'Files':
             return self.files(a.get('file', ''), a['folder'])
+        if 'paragraph' in a and self.app == 'Writer':
+            return self.paragraph(a['paragraph'], a['index'])
         if 'row' in a and self.app == 'Calc':
             return self.row(a['row'], a['index'])
         if self.app == 'Browser' and 'url' in a:
@@ -253,9 +348,9 @@ def start(session):
             except Exception as exc:
                 emit(failure=str(exc)[:300], serial=action['serial'])
     finally:
-        # A disposable compositor exits without Calc's normal shutdown dialog.
-        if computer.sheet:
-            lock = ROOT / ('.~lock.' + computer.sheet.name + '#')
+        # A disposable compositor exits without LibreOffice's normal shutdown dialog.
+        if computer.office:
+            lock = ROOT / ('.~lock.' + computer.office.name + '#')
             if lock.is_file() and not lock.is_symlink() and lock.read_bytes().endswith(
                     b'file:///out/home/.config/libreoffice/4;'):
                 lock.unlink()

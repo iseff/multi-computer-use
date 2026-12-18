@@ -59,7 +59,10 @@ signals:
 private:
     friend class Backend;
     void activate(QNetworkAccessManager &network, const QString &program);
-    void openDesktop(QNetworkAccessManager &network, const QString &program);
+    void listApps(QNetworkAccessManager &network, const QString &program, QJsonArray chat);
+    void openDesktop(QNetworkAccessManager &network, const QString &program, const QString &id = {});
+    void chat(QNetworkAccessManager &network, QJsonArray messages, const QJsonObject &options,
+              std::function<void(const QJsonObject &)> accept);
     void askModel(QNetworkAccessManager &network, const QString &system, const QJsonObject &context,
                   const QJsonObject &schema, std::function<void(const QJsonObject &)> accept);
     void computerEvent(const QJsonObject &event);
@@ -71,6 +74,7 @@ private:
     QString app = "Draft";
     QStringList lines;
     QString followup, instruction;
+    QProcess *discovery = nullptr;
     QProcess *desktop = nullptr;
     QNetworkReply *reply = nullptr;
     QTimer watchdog;
