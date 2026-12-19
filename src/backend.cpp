@@ -42,6 +42,7 @@ Lane::~Lane() {
 QString Lane::state() const {
     if (paused) return typing ? tr("Finishing paragraph") : tr("Sleeping");
     if (!problem.isEmpty()) return tr("Check input");
+    if (!approval.isEmpty()) return tr("Needs you");
     if (busy() && !running) return tr("Queued");
     if (choosing()) return tr("Choosing app");
     if (app != "Draft") {
@@ -74,6 +75,21 @@ void Lane::input(const QJsonObject &event) {
         desktop->write(encode({{"human", event}}) + '\n');
 }
 
+void Lane::view(bool active) {
+    joined = active;
+    if (desktop && app != "Draft")
+        desktop->write(encode({{"view", active}}) + '\n');
+    emit changed();
+}
+
+void Lane::confirm(bool allow) {
+    if (!desktop || approval.isEmpty() || paused) return;
+    desktop->write(encode({{"confirm", allow}, {"id", approvalId}}) + '\n');
+    approval.clear();
+    watchdog.start(300000);
+    emit changed();
+}
+
 void Lane::stop() {
     if (app == "Draft" && !choosing()) return;
     if (pending && !choosing()) report = tr("Stopped. Check any partial results in the folder.");
@@ -84,6 +100,19 @@ void Lane::stop() {
 }
 
 void Lane::computerEvent(const QJsonObject &event) {
+    if (event.contains("approval")) {
+        approval = event["approval"].toString();
+        approvalId = event["id"].toInt();
+        watchdog.stop();
+        emit changed();
+        return;
+    }
+    if (event.contains("application")) {
+        app = event["application"].toString();
+        if (app == "Draft") app += " (GUI)";
+        emit changed();
+        return;
+    }
     if (event.contains("frame")) {
         const bool firstFrame = screen.isEmpty();
         screen = "data:image/jpeg;base64," + event["frame"].toString();
@@ -99,6 +128,7 @@ void Lane::computerEvent(const QJsonObject &event) {
     }
     watchdog.stop();
     pending = false;
+    approval.clear();
     instruction.clear();
     question = event["question"].toString();
     report = event["done"].toString();
@@ -112,6 +142,8 @@ void Lane::computerEvent(const QJsonObject &event) {
 QJsonObject Lane::snapshot() const {
     return {{"name", name},
             {"app", app},
+            {"provider", provider},
+            {"budget", budget},
             {"folderId", folderId},
             {"report", report},
             {"task", task},
@@ -126,6 +158,9 @@ QJsonObject Lane::snapshot() const {
 }
 
 void Lane::restore(const QJsonObject &data) {
+    const auto savedProvider = data["provider"].toString();
+    if (QStringList{"OpenAI", "Anthropic", "Gemini"}.contains(savedProvider)) provider = savedProvider;
+    budget = qBound(20, data["budget"].toInt(100), 500);
     const auto savedApp = data["app"].toString();
     if (!savedApp.isEmpty()) app = savedApp; // Display only. A new run rediscovers launchers.
     const QUuid id(data["folderId"].toString());
@@ -158,6 +193,7 @@ void Lane::sleep() {
 }
 
 void Lane::release() {
+    approval.clear();
     watchdog.stop();
     if (discovery) {
         auto *old = std::exchange(discovery, nullptr);
@@ -205,6 +241,13 @@ void Lane::fail(const QString &message) {
 
 void Lane::activate(QNetworkAccessManager &network, const QString &program) {
     running = true;
+    if (pending && provider != "Local") {
+        report.clear();
+        question.clear();
+        app = provider;
+        openDesktop(network, program);
+        return;
+    }
     // A restored batch of draft paragraphs already has a destination.
     if (!pending) {
         openDesktop(network, program);
@@ -319,7 +362,7 @@ void Lane::openDesktop(QNetworkAccessManager &network, const QString &program, c
         }
         desktop->setStandardErrorFile(QProcess::nullDevice());
         desktop->start(QFileInfo(program).dir().filePath("agent.py"), {folder()});
-        desktop->write(encode({{"desktop_id", id}, {"task", task}, {"reply", instruction}}) + '\n');
+        desktop->write(encode({{"provider", provider}, {"budget", budget}, {"desktop_id", id}, {"task", task}, {"reply", instruction}}) + '\n');
     }
     emit changed();
 }
@@ -466,6 +509,7 @@ Backend::Backend(QObject *parent, const QString &program, QNetworkAccessManager 
 }
 
 Backend::~Backend() {
+    if (voice) voice->closeWriteChannel();
     if (debounce.isActive()) save();
     for (auto *lane : workspaces) {
         lane->disconnect(this);
@@ -696,12 +740,80 @@ void Backend::start() {
     if (!started) reject(tr("No idle workspace has a task ready."));
 }
 
+void Backend::dictate() {
+    if (transcribing) return;
+    if (recording) {
+        voice->write("submit\n");
+        recording = false;
+        transcribing = true;
+        emit changed();
+        return;
+    }
+    if (QStandardPaths::findExecutable("pw-record").isEmpty() ||
+        QStandardPaths::findExecutable("superwhisper").isEmpty()) {
+        reject(tr("Voice requires PipeWire and Superwhisper."));
+        return;
+    }
+    voice = new QProcess(this);
+    feedback.clear();
+    recording = true;
+    auto *process = voice;
+    auto finish = [this, process](int status) {
+        if (voice != process) return;
+        voice = nullptr;
+        recording = transcribing = false;
+        auto text = QString::fromUtf8(process->readAllStandardOutput()).simplified();
+        process->deleteLater();
+        if (status || text.isEmpty()) reject(tr("No transcript. Check your microphone and Superwhisper."));
+        else emit transcript(text);
+        emit changed();
+    };
+    connect(process, &QProcess::finished, this, finish);
+    connect(process, &QProcess::errorOccurred, this, [finish](QProcess::ProcessError error) {
+        if (error == QProcess::FailedToStart) finish(-1);
+    });
+    connect(process, &QProcess::readyReadStandardOutput, this, [this, process] {
+        if (!process->canReadLine() || !process->peek(14).startsWith("transcribing")) return;
+        process->readLine();
+        recording = false;
+        transcribing = true;
+        emit changed();
+    });
+    process->start(QFileInfo(sandbox).dir().filePath("voice.py"), {});
+    emit changed();
+}
+
 bool Backend::submit(QString target, QString message) {
     message = message.trimmed();
     feedback.clear();
     emit changed();
     if (message.isEmpty()) return false;
     const auto flags = QRegularExpression::CaseInsensitiveOption;
+    if (message.startsWith("tell ", Qt::CaseInsensitive)) {
+        const auto request = message.mid(5).trimmed();
+        Lane *recipient = nullptr;
+        for (auto *lane : workspaces)
+            if (request.startsWith(lane->name + " to ", Qt::CaseInsensitive)
+                && (!recipient || lane->name.size() > recipient->name.size())) recipient = lane;
+        if (!recipient) return reject(tr("Unknown workspace. Check its name."));
+        message = request.mid(recipient->name.size() + 4).trimmed();
+        if (message.isEmpty()) return false;
+        if (recipient->desktop && recipient->pending && recipient->app != "Draft") {
+            recipient->desktop->write(encode({{"steer", message}}) + '\n');
+            feedback = tr("Sent guidance to %1.").arg(recipient->name);
+            emit changed();
+            return true;
+        }
+        if (recipient->choosing() && !recipient->paused) {
+            recipient->release();
+            recipient->instruction = message;
+            emit recipient->changed();
+            return true;
+        }
+        if (!enqueue(recipient, message))
+            return reject(tr("%1 is busy or asleep. Your message is still here.").arg(recipient->name));
+        return true;
+    }
     auto add = QRegularExpression("^new workspace (.+?)[.!]?$", flags).match(message);
     if (add.hasMatch()) {
         const auto spec = add.captured(1);
@@ -756,7 +868,7 @@ bool Backend::submit(QString target, QString message) {
             else {
                 if (lane->desktop && lane->app != "Draft" && lane->paused) {
                     lane->desktop->write("{\"hold\":false}\n");
-                    if (lane->pending) lane->watchdog.start(300000);
+                    if (lane->pending && lane->approval.isEmpty()) lane->watchdog.start(300000);
                 }
                 lane->paused = false;
                 emit lane->changed();

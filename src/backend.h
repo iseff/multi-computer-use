@@ -9,6 +9,9 @@
 
 class Lane : public QObject {
     Q_OBJECT
+    Q_PROPERTY(QString provider MEMBER provider NOTIFY changed)
+    Q_PROPERTY(int budget MEMBER budget NOTIFY changed)
+    Q_PROPERTY(QString approval MEMBER approval NOTIFY changed)
     Q_PROPERTY(QString app READ application NOTIFY changed)
     Q_PROPERTY(bool choosing READ choosing NOTIFY changed)
     Q_PROPERTY(QString screen MEMBER screen NOTIFY screenChanged)
@@ -32,12 +35,16 @@ public:
     QString application() const { return app; }
     bool choosing() const { return pending && !desktop; }
     QString screen, report, folderId;
+    QString provider = "Local", approval;
+    int budget = 100, approvalId = 0;
+    Q_INVOKABLE void confirm(bool allow);
+    Q_INVOKABLE void view(bool active);
     bool joined = false;
     QString name, question, preview, problem, task, draft;
     bool paused = false;
     bool running = false;
     bool busy() const { return pending || !lines.isEmpty(); }
-    bool waiting() const { return !busy() && !question.isEmpty(); }
+    bool waiting() const { return !approval.isEmpty() || (!busy() && !question.isEmpty()); }
     QString state() const;
     Q_INVOKABLE void input(const QJsonObject &event);
     Q_INVOKABLE void stop();
@@ -90,6 +97,8 @@ class Backend : public QObject {
     Q_PROPERTY(Lane *selected READ selected NOTIFY selectedChanged)
     Q_PROPERTY(QString warning MEMBER warning NOTIFY changed)
     Q_PROPERTY(QString feedback MEMBER feedback NOTIFY changed)
+    Q_PROPERTY(bool recording MEMBER recording NOTIFY changed)
+    Q_PROPERTY(bool transcribing MEMBER transcribing NOTIFY changed)
     Q_PROPERTY(int active READ active NOTIFY changed)
     Q_PROPERTY(int queued READ queued NOTIFY changed)
     Q_PROPERTY(int capacity MEMBER capacity NOTIFY changed)
@@ -110,9 +119,11 @@ public:
     Q_INVOKABLE bool submit(QString target, QString message);
     Q_INVOKABLE void start();
     Q_INVOKABLE void save();
+    Q_INVOKABLE void dictate();
 
 signals:
     void changed();
+    void transcript(QString text);
     void listChanged();
     void inboxChanged();
     void selectedChanged();
@@ -133,4 +144,6 @@ private:
     bool writable = true;
     QNetworkAccessManager *network;
     QTimer debounce, scheduler;
+    QProcess *voice = nullptr;
+    bool recording = false, transcribing = false;
 };

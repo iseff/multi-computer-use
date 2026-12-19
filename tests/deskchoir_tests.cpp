@@ -265,6 +265,48 @@ private slots:
         QVERIFY(backend.selected()->choosing());
     }
 
+    void cloudApprovalAndRouting() {
+        QTemporaryDir dir;
+        qputenv("XDG_DATA_HOME", dir.path().toUtf8());
+        FakeModel model;
+        Backend backend(nullptr, fakeDesktop(dir.path()), &model);
+        const QString agent = dir.path() + "/agent.py";
+        QVERIFY(write(agent, R"(#!/usr/bin/python -u
+import json, sys
+job = json.loads(input())
+assert job["provider"] == "Gemini" and job["budget"] == 40
+print(json.dumps(dict(application="App")))
+print(json.dumps(dict(approval="Click", id=1)))
+assert json.loads(input()) == {"steer": "check the totals"}
+print(json.dumps(dict(approval="Type", id=2)))
+assert json.loads(input()) == {"confirm": True, "id": 2}
+print(json.dumps(dict(done="Approved once")))
+sys.stdin.read()
+)"));
+        QVERIFY(QFile::setPermissions(agent, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+        auto *target = backend.lanes().last();
+        QCOMPARE(target->provider, "Local");
+        target->provider = "Gemini";
+        target->budget = 40;
+        QVERIFY(backend.submit("Agenda", "run"));
+        QTRY_COMPARE(target->approval, "Click");
+        QCOMPARE(backend.inbox().size(), 1);
+        QVERIFY(!backend.submit("Invitation", "Tell Unknown to delete"));
+        QVERIFY(backend.submit("Invitation", "Tell Agenda to check the totals"));
+        QTRY_COMPARE(target->approval, "Type");
+        target->confirm(true);
+        target->confirm(true);
+        QTRY_COMPARE(target->report, "Approved once");
+        QVERIFY(model.requests.isEmpty());
+        QVERIFY(backend.inbox().isEmpty());
+        backend.save();
+        Backend restored;
+        QCOMPARE(restored.lanes().last()->provider, "Gemini");
+        QCOMPARE(restored.lanes().last()->budget, 40);
+        QVERIFY(restored.inbox().isEmpty());
+        QVERIFY(!restored.lanes().last()->busy());
+    }
+
     void chooseBeforeOpening() {
         QTemporaryDir dir;
         qputenv("XDG_DATA_HOME", dir.path().toUtf8());
@@ -689,6 +731,7 @@ import json, sys
 job = json.loads(input())
 print(json.dumps(dict(done="Ready to join")))
 for msg in sys.stdin:
+    if "view" in json.loads(msg): continue
     print(json.dumps(dict(done=json.loads(msg)["human"]["text"])))
 )"));
         QVERIFY(QFile::setPermissions(agent, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));

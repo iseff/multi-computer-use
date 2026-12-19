@@ -64,6 +64,16 @@ def read_sheet(path):
     return rows
 
 
+def contiguous(path):
+    # Calc encodes gaps and duplicate rows using repeat counts. Never overwrite them.
+    ns = '{urn:oasis:names:tc:opendocument:xmlns:table:1.0}'
+    rows = ET.parse(path).findall('.//' + ns + 'table-row')
+    for row in rows[:len(read_sheet(path))]:
+        if row.get(ns + 'number-rows-repeated', '1') != '1' or not ''.join(row.itertext()).strip():
+            return False
+    return True
+
+
 class Computer:
     def __init__(self, session):
         self.session = session
@@ -74,6 +84,7 @@ class Computer:
         # Keep a keyboard present between actions. Qt loses dialog focus if the
         # last keyboard disappears when a one-shot virtual input client exits.
         self.launch('wtype', '-s', '2147483647')
+        self.viewing = False
         self.app = None
         self.office = None
         time.sleep(.2)
@@ -96,7 +107,7 @@ class Computer:
                     previous = data
             except subprocess.SubprocessError:
                 pass
-            time.sleep(.35)
+            time.sleep(.045 if self.viewing else .24)
 
     def open(self, app, url='', desktop_id=None):
         self.app = app
@@ -250,6 +261,7 @@ class Computer:
         # Paste plain text through the private Wayland clipboard to preserve Unicode.
         subprocess.run(['wl-copy', '--type', 'text/plain;charset=utf-8'], env=self.env,
                        input=value.encode(), stdout=subprocess.DEVNULL, check=True, timeout=5)
+        self.input({'key': 'ctrl+End'})
         if index:
             self.input({'key': 'Return'})
         if index < 2:
@@ -286,6 +298,9 @@ class Computer:
         return {'verified': rows[-1], 'sheet': self.office.name}
 
     def act(self, a):
+        if 'view' in a:
+            self.viewing = a['view']
+            return {}
         if 'open' in a:
             return self.open(a['open'], a.get('url'), a.get('desktop_id'))
         if 'human' in a:
@@ -295,6 +310,24 @@ class Computer:
             return self.observe()
         if not self.focused():
             raise ValueError('An unexpected window has focus')
+        if 'capture' in a:
+            screen = self.run('grim', '-s', '1', '-t', 'png', '-')
+            return {'png': base64.b64encode(screen).decode(), 'size': struct.unpack('>II', screen[16:24])}
+        if 'remote' in a:
+            for _ in range(a['remote'].get('count', 1)):
+                self.input(a['remote'])
+            return {}
+        if 'sync' in a and self.office:
+            if self.office.name not in self.focused().get('title', ''):
+                raise ValueError('Return to the original document before continuing.')
+            if self.app == 'Calc':
+                self.input({'key': 'Return'})
+            self.input({'key': 'ctrl+s'})
+            time.sleep(.6)
+            state = self.observe()
+            if self.app == 'Calc' and not contiguous(self.office):
+                raise ValueError('Nonadjacent rows found. Review the sheet before continuing.')
+            return state
         if 'word' in a and self.app == 'Desktop':
             matches = self.words.get(a['word'], [])
             if len(matches) != 1:

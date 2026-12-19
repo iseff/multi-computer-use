@@ -1,0 +1,40 @@
+#!/bin/bash
+# From a checkout or the release URL. Never run the build as root.
+set -euo pipefail
+if (( EUID == 0 )); then echo "Run as your desktop user." >&2; exit 1; fi
+if ! command -v pacman >/dev/null; then echo "Deskchoir alpha requires Omarchy." >&2; exit 1; fi
+prefix=${PREFIX:-"$HOME/.local"}
+packages=(base-devel git cmake ninja pkgconf qt6-base qt6-declarative qt6-svg qt6-wayland
+          curl libarchive bubblewrap dbus sway foot chromium gtk3 folio socat grim wtype
+          wl-clipboard tesseract tesseract-data-eng python python-gobject libsecret hyprland)
+command -v libreoffice >/dev/null || packages+=(libreoffice-fresh)
+if [[ ${DESKCHOIR_LOCAL:-1} == 1 ]] && ! command -v ollama >/dev/null; then packages+=(ollama); fi
+missing=$(pacman -T "${packages[@]}") || [[ $? == 127 ]]
+if [[ -n "$missing" ]]; then
+    mapfile -t deps <<< "$missing"
+    sudo pacman -S --needed "${deps[@]}" </dev/tty
+fi
+pacman -Si cua-driver-bin >/dev/null || { echo 'Enable the Omarchy package repository first.' >&2; exit 1; }
+if [[ -f ${BASH_SOURCE[0]:-} ]]; then
+    cd "$(dirname "${BASH_SOURCE[0]}")/.."
+else
+    checkout=$(mktemp -d)
+    trap 'rm -rf -- "$checkout"' EXIT
+    git clone --depth 1 --branch v0.1.0-alpha.1 https://github.com/iseff/multi-computer-use.git "$checkout"
+    cd "$checkout"
+fi
+bin/prepare
+bin/build
+cmake --install build --prefix "$prefix"
+if [[ ${DESKCHOIR_LOCAL:-1} == 1 ]]; then
+    export OLLAMA_HOST=127.0.0.1:11434
+    if ! curl -fsS "http://$OLLAMA_HOST/api/tags" >/dev/null 2>&1; then
+        sudo systemctl enable --now ollama.service
+        for i in {1..30}; do
+            if curl -fsS "http://$OLLAMA_HOST/api/tags" >/dev/null 2>&1; then break; fi
+            sleep 1
+        done
+    fi
+    ollama show qwen3:8b >/dev/null 2>&1 || ollama pull qwen3:8b
+fi
+echo "Open Deskchoir in the launcher or run $prefix/bin/deskchoir"

@@ -49,12 +49,22 @@ def exercise(app):
                 ids = {'Writer': 'libreoffice-writer.desktop', 'Desktop': 'omacalc.desktop'}
                 state = action(open=app, url=url, desktop_id=ids.get(app))
                 assert state['focused'] and state['screen'], state
+                action(view=True)
+                capture = action(capture=True)
+                assert capture['png'].startswith('iVBOR') and min(capture['size']) > 200
+                action(view=False)
                 if app == 'Desktop':
                     assert 'calc' in state['title'].lower(), state
                 elif app == 'Writer':
                     lines = ['Deskchoir Press Release', 'Work together — in separate desktops.']
                     for index, line in enumerate(lines):
                         assert action(paragraph=line, index=index)['verified'] == line
+                    action(human={'key': 'ctrl+End'})
+                    action(human={'key': 'Return'})
+                    action(human={'text': 'Human addition'})
+                    assert action(sync=True)['paragraphs'] == lines + ['Human addition']
+                    assert action(paragraph='Continued', index=3)['verified'] == 'Continued'
+                    lines += ['Human addition', 'Continued']
                     with ZipFile(work / state['document']) as doc:
                         page = ElementTree.fromstring(doc.read('content.xml'))
                         assert all(line in ''.join(page.itertext()) for line in lines)
@@ -71,7 +81,9 @@ def exercise(app):
                     action(human={'key': 'Return'})
                     action(human={'key': 'ctrl+s'})
                     time.sleep(.6)
-                    assert action(observe=True)['rows'][-1][0] == 'Human'
+                    assert action(sync=True)['rows'][-1][0] == 'Human'
+                    assert action(row=['Meals', '30'], index=4)['verified'] == ['Meals', '30']
+                    assert action(observe=True)['rows'][3][0] == 'Human'
                 elif app == 'Files':
                     assert state['files'] == ['ticket.txt']
                     action(file='ticket.txt', folder='Travel')

@@ -56,10 +56,20 @@ ApplicationWindow {
         form.error = ""
         nameInput.text = lane ? lane.name : ""
         taskInput.text = ""
+        provider.currentIndex = lane ? provider.find(lane.provider) : 0
+        budget.value = lane ? lane.budget : 100
         form.open()
     }
     Shortcut { sequence: "Ctrl+Shift+D"; onActivated: { backend.examples(); win.choose(backend.selected, false) } }
     Shortcut { sequence: "Ctrl+N"; onActivated: win.showEditor(null) }
+    Shortcut { sequence: "Ctrl+Space"; enabled: !form.visible; onActivated: backend.dictate() }
+    Connections {
+        target: backend
+        function onTranscript(text) {
+            command.text = (command.text + " " + text).trim()
+            command.forceActiveFocus()
+        }
+    }
     Shortcut { sequence: "Ctrl+I"; onActivated: win.inboxOpen = !win.inboxOpen }
     Shortcut { sequence: "Ctrl+0"; onActivated: { win.broadcast = true; command.forceActiveFocus() } }
     Shortcut { sequence: "Ctrl+Return"; onActivated: backend.start() }
@@ -130,8 +140,8 @@ ApplicationWindow {
             minimumHeight: 380
             color: theme.background
             title: lane ? lane.name + " · Deskchoir" : "Deskchoir"
-            Component.onCompleted: { lane.joined = true; picture.forceActiveFocus() }
-            onClosing: { if (lane) lane.joined = false; destroy() }
+            Component.onCompleted: { lane.view(true); picture.forceActiveFocus() }
+            onClosing: { if (lane) lane.view(false); destroy() }
             Connections {
                 target: remote.lane
                 function onChanged() { if (!remote.lane.running) remote.close() }
@@ -154,6 +164,11 @@ ApplicationWindow {
                             backend.submit(remote.lane.name, remote.lane.paused ? "resume" : "sleep")
                             picture.forceActiveFocus()
                         }
+                    }
+                    Action {
+                        visible: remote.lane && remote.lane.approval.length > 0
+                        text: qsTr("Review in inbox")
+                        onClicked: { win.inboxOpen = true; win.raise(); win.requestActivate() }
                     }
                     Action { text: qsTr("Leave"); onClicked: remote.close() }
                 }
@@ -230,11 +245,12 @@ ApplicationWindow {
                     MouseArea { anchors.fill: parent; onClicked: win.choose(sheet.lane, true) }
                 }
                 Action {
-                    text: sheet.lane.paused ? qsTr("Resume") : sheet.lane.busy ? qsTr("Sleep")
+                    text: sheet.lane.approval ? qsTr("Review") : sheet.lane.paused ? qsTr("Resume") : sheet.lane.busy ? qsTr("Sleep")
                           : sheet.lane.waiting ? qsTr("Reply") : qsTr("Run")
                     enabled: sheet.lane.paused || sheet.lane.busy || sheet.lane.waiting || task.text.trim().length > 0
                     onClicked: {
-                        if (sheet.lane.waiting && !sheet.lane.paused) win.choose(sheet.lane, true)
+                        if (sheet.lane.approval) win.inboxOpen = true
+                        else if (sheet.lane.waiting && !sheet.lane.paused) win.choose(sheet.lane, true)
                         else backend.submit(sheet.title, sheet.lane.paused ? "resume" : sheet.lane.busy ? "sleep" : "run")
                     }
                 }
@@ -246,7 +262,11 @@ ApplicationWindow {
                 }
             }
             Label {
-                text: sheet.computer && !sheet.lane.choosing ? sheet.lane.app + "   ·   " + sheet.lane.state : sheet.lane.state
+                Layout.fillWidth: true
+                elide: Text.ElideRight
+                textFormat: Text.PlainText
+                text: (sheet.lane.provider === "Local" ? "" : sheet.lane.provider + "   ·   ")
+                      + (sheet.computer && !sheet.lane.choosing ? sheet.lane.app + "   ·   " : "") + sheet.lane.state
                 color: sheet.lane.busy || sheet.lane.waiting ? sheet.tint : win.subtle
                 font.pixelSize: 13
             }
@@ -321,7 +341,7 @@ ApplicationWindow {
                     onClicked: sheet.join()
                 }
             }
-            Item { visible: sheet.computer && !sheet.lane.screen.length; Layout.fillHeight: true }
+            Item { visible: (sheet.computer || sheet.lane.choosing) && !sheet.lane.screen.length; Layout.fillHeight: true }
             Label {
                 visible: sheet.computer && text.length > 0
                 Layout.fillWidth: true
@@ -334,7 +354,7 @@ ApplicationWindow {
             }
             ScrollView {
                 id: scroll
-                visible: !sheet.computer
+                visible: !sheet.computer && !sheet.lane.choosing
                 Layout.fillHeight: true
                 Layout.fillWidth: true
                 clip: true
@@ -509,7 +529,7 @@ ApplicationWindow {
                                 cursorShape: Qt.PointingHandCursor; onClicked: win.choose(nav.modelData, true) }
                         }
                     }
-                    Label { text: "qwen3:8b"; font.family: "monospace"; color: win.subtle; font.pixelSize: 13 }
+                    Label { text: backend.selected.provider === "Local" ? "qwen3:8b" : backend.selected.provider; font.family: "monospace"; color: win.subtle; font.pixelSize: 13 }
                     Action {
                         Layout.fillWidth: true
                         text: qsTr("Sleep all")
@@ -575,9 +595,20 @@ ApplicationWindow {
                                 ColumnLayout {
                                     Label { text: item.modelData.name; font.bold: true; font.pixelSize: 16
                                         color: theme.accent; textFormat: Text.PlainText; Layout.fillWidth: true; elide: Text.ElideRight }
-                                    Label { text: item.modelData.question; wrapMode: Text.Wrap; Layout.fillWidth: true; textFormat: Text.PlainText }
+                                    Label { text: item.modelData.approval || item.modelData.question; wrapMode: Text.WrapAnywhere; Layout.fillWidth: true; textFormat: Text.PlainText }
                                 }
-                                Action { text: qsTr("Reply"); onClicked: {
+                                Action {
+                                    visible: item.modelData.approval.length > 0 && !item.modelData.paused
+                                    text: qsTr("Decline")
+                                    onClicked: item.modelData.confirm(false)
+                                }
+                                Action {
+                                    visible: item.modelData.approval.length > 0 && !item.modelData.paused
+                                    text: qsTr("Allow once")
+                                    onClicked: item.modelData.confirm(true)
+                                }
+                                Action { visible: !item.modelData.approval || item.modelData.paused
+                                    text: item.modelData.paused ? qsTr("Resume") : qsTr("Reply"); onClicked: {
                                     if (item.modelData.paused) backend.submit(item.modelData.name, "resume")
                                     win.choose(item.modelData, true)
                                 }}
@@ -615,11 +646,19 @@ ApplicationWindow {
                     background: Rectangle { radius: 6; color: win.surface; border.color: command.activeFocus ? theme.accent : win.line }
                     onAccepted: if (text.trim().length) win.send()
                 }
+                Action {
+                    text: backend.recording ? qsTr("Finish") : backend.transcribing ? qsTr("Working") : qsTr("Mic")
+                    selected: backend.recording
+                    enabled: !backend.transcribing
+                    onClicked: backend.dictate()
+                }
                 Action { text: qsTr("Send"); enabled: command.text.trim().length > 0; primary: true; onClicked: win.send() }
             }
             Label {
                 Layout.fillWidth: true
-                text: backend.feedback || qsTr("Alt+Space to dictate   ·   Ctrl+L to reply   ·   Ctrl+I for inbox   ·   Ctrl+N for a new workspace")
+                text: backend.recording ? qsTr("Recording · Ctrl+Space to finish and review")
+                      : backend.transcribing ? qsTr("Transcribing with Superwhisper…")
+                      : backend.feedback || qsTr("Alt+Space to dictate   ·   Ctrl+L to reply   ·   Ctrl+I for inbox   ·   Ctrl+N for a new workspace")
                 color: backend.feedback ? theme.colors.yellow : win.subtle
                 font.pixelSize: 13
                 textFormat: Text.PlainText
@@ -642,6 +681,10 @@ ApplicationWindow {
             const ok = existing ? backend.rename(existing, nameInput.text) : backend.create(nameInput.text,taskInput.text)
             if (!ok) { error = backend.feedback; return }
             const lane = existing || backend.selected
+            if (!lane.busy && !lane.joined && !lane.running) {
+                lane.provider = provider.currentText
+                lane.budget = budget.value
+            }
             close()
             win.choose(lane, true)
         }
@@ -664,6 +707,35 @@ ApplicationWindow {
                 placeholderText: qsTr("What should this worker do? (optional)")
                 onAccepted: form.apply()
             }
+            RowLayout {
+                enabled: !form.existing || (!form.existing.busy && !form.existing.joined && !form.existing.running)
+                Label { text: qsTr("Computer use"); Layout.fillWidth: true }
+                ComboBox {
+                    id: provider
+                    objectName: "provider"
+                    model: ["Local", "OpenAI", "Anthropic", "Gemini"]
+                    Layout.preferredWidth: 180
+                }
+            }
+            Label {
+                visible: provider.currentIndex > 0
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                color: theme.colors.yellow
+                text: qsTr("Running sends tasks, replies, installed app names and screenshots (including your edits) to %1. Review each proposed input in the inbox.").arg(provider.currentText)
+            }
+            RowLayout {
+                visible: provider.currentIndex > 0
+                enabled: provider.enabled
+                Label { text: qsTr("Estimated budget (US cents)"); Layout.fillWidth: true }
+                SpinBox { id: budget; from: 20; to: 500; stepSize: 10; value: 100 }
+            }
+            Label {
+                visible: provider.currentIndex > 0
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                text: qsTr("%1 requests per run at an estimated 10¢ each. Actual charges vary. Set a billing limit with your provider.").arg(Math.floor(budget.value / 10))
+            }
             Action {
                 visible: !!form.existing
                 text: form.existing && form.existing.paused ? qsTr("Resume") : qsTr("Sleep")
@@ -671,6 +743,12 @@ ApplicationWindow {
                     backend.submit(form.existing.name, form.existing.paused ? "resume" : "sleep")
                     form.close()
                 }
+            }
+            Label {
+                visible: !!form.existing && !provider.enabled
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                text: qsTr("Stop this desktop before changing providers.")
             }
             Label { text: form.error; visible: text.length > 0; Layout.fillWidth: true; wrapMode: Text.Wrap; color: theme.colors.red }
             RowLayout {

@@ -17,7 +17,7 @@
 int main(int argc, char *argv[]) {
     QGuiApplication app(argc, argv);
     app.setApplicationName("deskchoir");
-    app.setApplicationVersion("0.1.0");
+    app.setApplicationVersion("0.1.0-alpha.1");
 
     // Matches the window to deskchoir.desktop, so the compositor (Wayland app_id)
     // and the launcher pick up the installed icon. The compiled-in copy covers

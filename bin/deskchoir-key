@@ -1,0 +1,10 @@
+#!/bin/bash
+set -euo pipefail
+case "${1:-}" in
+  OpenAI|Anthropic|Gemini) ;;
+  *) echo "Usage: deskchoir-key OpenAI|Anthropic|Gemini" >&2; exit 2 ;;
+esac
+read -rsp "$1 API key: " key
+echo >&2
+[[ -n "$key" ]]
+printf %s "$key" | secret-tool store --label="Deskchoir $1" service deskchoir provider "$1"

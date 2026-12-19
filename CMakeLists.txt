@@ -39,4 +39,5 @@ install(FILES share/deskchoir.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/appli
 install(FILES share/deskchoir.svg DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps)
 install(DIRECTORY runtime .runtime DESTINATION lib/deskchoir USE_SOURCE_PERMISSIONS
         PATTERN "__pycache__" EXCLUDE)
-install(FILES THIRD_PARTY.md DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/deskchoir)
+install(FILES LICENSE THIRD_PARTY.md DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/deskchoir)
+install(PROGRAMS bin/deskchoir-key DESTINATION ${CMAKE_INSTALL_BINDIR})
